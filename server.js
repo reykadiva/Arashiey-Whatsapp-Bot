@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -5,7 +7,12 @@ import { config, log } from './src/config.js';
 import * as db from './src/db.js';
 import { isAuthed, lockedFor, login, logout as authLogout, sessionCookie } from './src/auth.js';
 import * as wa from './src/whatsapp.js';
-import { applySchedule, getReminderSettings, runReminder, saveReminderSettings } from './src/scheduler.js';
+import {
+  applySchedule,
+  getUserReminderState,
+  runUserReminder,
+  saveUserReminderSettings,
+} from './src/scheduler.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
 const PUBLIC_PATHS = new Set(['/login', '/login.js', '/app.css', '/favicon.ico']);
@@ -28,12 +35,25 @@ app.get('/favicon.ico', (req, res) => res.status(204).end());
 
 app.post('/api/auth/login', (req, res) => {
   const wait = lockedFor(req.ip);
-  if (wait) return res.status(429).json({ error: `Terlalu banyak percobaan. Coba lagi dalam ${wait} detik.` });
+  if (wait) {
+    const mins = Math.ceil(wait / 60);
+    return res
+      .status(429)
+      .json({ error: `Terlalu banyak percobaan login gagal (maks 5x / 15 menit). Coba lagi dalam ${wait} detik (~${mins} menit).` });
+  }
   if (!config.password) {
     return res.status(503).json({ error: 'DASHBOARD_PASSWORD belum diisi di .env, login dinonaktifkan.' });
   }
   const token = login(req.ip, req.body?.password);
-  if (!token) return res.status(401).json({ error: 'Password salah.' });
+  if (!token) {
+    const locked = lockedFor(req.ip);
+    if (locked) {
+      return res
+        .status(429)
+        .json({ error: `Percobaan gagal mencapai batas 5 kali. Akun dikunci sementara selama ${locked} detik (15 menit).` });
+    }
+    return res.status(401).json({ error: 'Password salah.' });
+  }
   res.set('Set-Cookie', sessionCookie(token));
   res.json({ ok: true });
 });
@@ -56,11 +76,15 @@ app.post('/api/auth/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-const maskNumber = (d) => `+${d.slice(0, 4)}****${d.slice(-3)}`;
-
 app.get('/api/status', (req, res) => {
   const { state, qr, me, updatedAt } = wa.status;
-  res.json({ wa: { state, qr, me, updatedAt }, allowedCount: config.allowed.length });
+  const users = db.listUsers();
+  const activeCount = users.filter((u) => u.is_active).length;
+  res.json({
+    wa: { state, qr, me, updatedAt },
+    allowedCount: activeCount,
+    totalUsers: users.length,
+  });
 });
 
 app.post('/api/wa/logout', async (req, res) => {
@@ -73,71 +97,168 @@ app.post('/api/wa/reconnect', async (req, res) => {
   res.json({ ok: true });
 });
 
-function taskState() {
-  const session = db.activeSession();
-  const tasks = db.listTasks(session.id);
-  return { session: { id: session.id, created_at: session.created_at }, tasks };
+/* API Manajemen Pengguna */
+
+app.get('/api/users', (req, res) => {
+  res.json({ users: db.listUsers() });
+});
+
+app.post('/api/users', (req, res) => {
+  try {
+    const user = db.createUser({
+      name: req.body?.name,
+      phone: req.body?.phone,
+    });
+    res.status(201).json({ user, users: db.listUsers() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch('/api/users/:id', (req, res) => {
+  try {
+    const user = db.updateUser(Number(req.params.id), {
+      name: req.body?.name,
+      phone: req.body?.phone,
+      is_active: req.body?.is_active,
+    });
+    res.json({ user, users: db.listUsers() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/users/:id', (req, res) => {
+  try {
+    const removed = db.deleteUser(Number(req.params.id));
+    res.json({ removed, users: db.listUsers() });
+  } catch (err) {
+    res.status(404).json({ error: err.message });
+  }
+});
+
+/* Helper Resolusi Pengguna */
+
+function resolveTargetUser(req, res) {
+  const rawId = req.query.userId ?? req.body?.userId;
+  let user = null;
+  if (rawId !== undefined && rawId !== '') {
+    user = db.getUserById(Number(rawId));
+    if (!user) {
+      res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+      return null;
+    }
+    return user;
+  }
+  const all = db.listUsers();
+  if (all.length === 0) {
+    res.status(404).json({ error: 'Belum ada pengguna terdaftar. Tambahkan pengguna dulu di tab Pengguna.' });
+    return null;
+  }
+  return all[0];
 }
 
-app.get('/api/tasks', (req, res) => res.json(taskState()));
-
-app.post('/api/tasks', (req, res) => {
-  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-  if (!text) return res.status(400).json({ error: 'Tulis isi tugas dulu.' });
-  if (text.length > MAX_TASK_TEXT) return res.status(400).json({ error: `Maksimal ${MAX_TASK_TEXT} karakter.` });
-  db.addTask(text, 'dashboard');
-  res.status(201).json(taskState());
-});
-
-app.patch('/api/tasks/:id', (req, res) => {
-  const task = db.taskById(Number(req.params.id));
-  const status = req.body?.status;
-  if (!task) return res.status(404).json({ error: 'Tugas tidak ditemukan di sesi aktif.' });
-  if (status !== 'done' && status !== 'pending') return res.status(400).json({ error: 'Status tidak valid.' });
-  db.setTaskStatus(task.id, status);
-  res.json(taskState());
-});
-
-app.delete('/api/tasks/:id', (req, res) => {
-  const task = db.taskById(Number(req.params.id));
-  if (!task) return res.status(404).json({ error: 'Tugas tidak ditemukan di sesi aktif.' });
-  db.softDeleteTask(task.id);
-  res.json(taskState());
-});
-
-app.post('/api/session/reset', (req, res) => {
-  const result = db.resetSession();
-  res.json({ ...result, ...taskState() });
-});
-
-app.get('/api/sessions/archived', (req, res) => res.json({ sessions: db.archivedSessions() }));
-
-function reminderState() {
+function taskState(user) {
+  const session = db.activeSession(user.id);
+  const tasks = db.listTasks(user.id, session.id);
   return {
-    ...getReminderSettings(),
-    timezone: config.timezone,
-    targets: config.allowed.map((value) => ({ value, label: maskNumber(value) })),
+    user: { id: user.id, name: user.name, phone: user.phone, is_active: user.is_active },
+    session: { id: session.id, created_at: session.created_at },
+    tasks,
   };
 }
 
-app.get('/api/reminders', (req, res) => res.json(reminderState()));
+app.get('/api/tasks', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  res.json(taskState(user));
+});
+
+app.post('/api/tasks', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  if (!text) return res.status(400).json({ error: 'Tulis isi tugas dulu.' });
+  if (text.length > MAX_TASK_TEXT) return res.status(400).json({ error: `Maksimal ${MAX_TASK_TEXT} karakter.` });
+  db.addTask(user.id, text, 'dashboard');
+  res.status(201).json(taskState(user));
+});
+
+app.patch('/api/tasks/:id', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  const status = req.body?.status;
+  if (status !== 'done' && status !== 'pending') return res.status(400).json({ error: 'Status tidak valid.' });
+  const updated = db.setTaskStatus(user.id, Number(req.params.id), status);
+  if (!updated) return res.status(404).json({ error: 'Tugas tidak ditemukan di sesi aktif pengguna ini.' });
+  res.json(taskState(user));
+});
+
+app.delete('/api/tasks/:id', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  const removed = db.softDeleteTask(user.id, Number(req.params.id));
+  if (!removed) return res.status(404).json({ error: 'Tugas tidak ditemukan di sesi aktif pengguna ini.' });
+  res.json(taskState(user));
+});
+
+app.post('/api/session/reset', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  const result = db.resetSession(user.id);
+  res.json({ ...result, ...taskState(user) });
+});
+
+app.get('/api/sessions/archived', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  res.json({
+    user: { id: user.id, name: user.name, phone: user.phone },
+    sessions: db.archivedSessions(user.id),
+  });
+});
+
+app.get('/api/reminders', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  res.json(getUserReminderState(user.id));
+});
 
 app.put('/api/reminders', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
   try {
-    saveReminderSettings({
+    const state = saveUserReminderSettings(user.id, {
       enabled: req.body?.enabled,
       times: req.body?.times,
-      target: req.body?.target || '',
     });
+    res.json(state);
   } catch (err) {
-    return res.status(400).json({ error: err.message });
+    res.status(400).json({ error: err.message });
   }
-  res.json(reminderState());
 });
 
 app.post('/api/reminders/test', async (req, res) => {
-  const result = await runReminder({ label: 'tes', force: true });
-  res.json({ ...result, ...reminderState() });
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  const result = await runUserReminder(user.id, { label: 'tes', force: true });
+  res.json({ ...result, ...getUserReminderState(user.id) });
+});
+
+app.get('/api/backup/download', async (req, res, next) => {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const fileName = `arashiey-bot-backup-${stamp}.db`;
+  const tempPath = path.join(os.tmpdir(), `${fileName}-${process.pid}-${Date.now()}`);
+  try {
+    await db.createBackupSnapshot(tempPath);
+    res.download(tempPath, fileName, async (err) => {
+      await fs.rm(tempPath, { force: true }).catch(() => {});
+      if (err && !res.headersSent) next(err);
+    });
+  } catch (err) {
+    await fs.rm(tempPath, { force: true }).catch(() => {});
+    next(err);
+  }
 });
 
 app.use(express.static(publicDir, { index: 'index.html' }));
@@ -151,7 +272,9 @@ app.use((err, req, res, next) => {
 });
 
 if (!config.password) log.warn('DASHBOARD_PASSWORD kosong: login dashboard ditolak untuk semua orang');
-if (config.allowed.length === 0) log.warn('ALLOWED_NUMBERS kosong: bot menolak semua pesan (fail-closed)');
+if (db.listActiveUsers().length === 0) {
+  log.warn('Tidak ada pengguna aktif di database: bot menolak semua pesan (fail-closed)');
+}
 
 applySchedule();
 wa.start().catch((err) => log.error({ err }, 'WhatsApp gagal dimulai'));

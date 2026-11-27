@@ -20,7 +20,10 @@
 
     <header class="topbar">
       <h1 class="wordmark">Arashiey <span>Bot</span></h1>
-      <button class="btn btn-quiet" type="button" id="logout-dashboard">Keluar</button>
+      <div class="flex flex-wrap items-center gap-2">
+        <a class="btn" href="/api/backup/download" id="download-backup" download>Unduh Backup</a>
+        <button class="btn btn-quiet" type="button" id="logout-dashboard">Keluar</button>
+      </div>
     </header>
 
     <div class="shell" id="main" tabindex="-1">
@@ -36,6 +39,18 @@
       </aside>
 
       <main>
+        <section class="panel user-switcher" aria-labelledby="active-user-label">
+          <div class="user-switcher-inner">
+            <div class="user-switcher-field">
+              <label class="label" id="active-user-label" for="user-select">Akun pengguna yang dikelola</label>
+              <select class="field" id="user-select" disabled>
+                <option>Memuat daftar pengguna...</option>
+              </select>
+            </div>
+            <div class="user-switcher-meta" id="active-user-meta"></div>
+          </div>
+        </section>
+
         <div class="tabs" role="tablist" aria-label="Bagian dashboard">
           <button class="tab" role="tab" id="tab-tugas" aria-controls="panel-tugas" aria-selected="true" type="button">
             Tugas aktif<span class="count" id="pending-count" hidden></span>
@@ -61,6 +76,17 @@
             type="button"
           >
             Riwayat
+          </button>
+          <button
+            class="tab"
+            role="tab"
+            id="tab-pengguna"
+            aria-controls="panel-pengguna"
+            aria-selected="false"
+            tabindex="-1"
+            type="button"
+          >
+            Pengguna<span class="count" id="users-count" hidden></span>
           </button>
         </div>
 
@@ -88,7 +114,7 @@
                   placeholder="Tulis tugas, lalu tekan Enter"
                   aria-describedby="task-form-error"
                 />
-                <button class="btn btn-primary sm:shrink-0" type="submit">Tambah tugas</button>
+                <button class="btn btn-primary sm:shrink-0" type="submit" id="task-submit-btn">Tambah tugas</button>
               </div>
               <p class="error-text mt-2" id="task-form-error" role="alert"></p>
             </form>
@@ -102,8 +128,8 @@
         <section class="panel" role="tabpanel" id="panel-pengingat" aria-labelledby="tab-pengingat" hidden>
           <div class="panel-head">
             <h2 class="text-2xl">Jadwal pengingat</h2>
-            <p class="muted small">
-              Bot mengirim daftar tugas yang belum selesai ke nomor tujuan. Zona waktu Asia/Jakarta (WIB).
+            <p class="muted small" id="reminder-subtitle">
+              Bot mengirim daftar tugas yang belum selesai milik pengguna terpilih. Zona waktu Asia/Jakarta (WIB).
             </p>
           </div>
           <div class="panel-body" id="reminder-body" aria-busy="true">
@@ -114,10 +140,62 @@
         <section class="panel" role="tabpanel" id="panel-riwayat" aria-labelledby="tab-riwayat" hidden>
           <div class="panel-head">
             <h2 class="text-2xl">Riwayat sesi</h2>
-            <p class="muted small">Sesi yang diarsipkan lewat reset, dari yang terbaru. Maksimal 50 sesi terakhir.</p>
+            <p class="muted small" id="archive-subtitle">
+              Sesi yang diarsipkan lewat reset untuk pengguna terpilih, dari yang terbaru.
+            </p>
           </div>
           <div class="panel-body" id="archive-body" aria-busy="true">
             <p class="muted">Memuat riwayat...</p>
+          </div>
+        </section>
+
+        <section class="panel" role="tabpanel" id="panel-pengguna" aria-labelledby="tab-pengguna" hidden>
+          <div class="panel-head">
+            <h2 class="text-2xl">Daftar pengguna</h2>
+            <p class="muted small">
+              Kelola akses whitelist bot secara langsung tanpa perlu mengubah .env atau restart server.
+            </p>
+          </div>
+          <div class="panel-body">
+            <form id="user-form" class="user-add-form mb-6" novalidate>
+              <div class="user-add-grid">
+                <div>
+                  <label class="label" for="user-name-input">Nama pengguna</label>
+                  <input
+                    class="field"
+                    id="user-name-input"
+                    name="name"
+                    type="text"
+                    maxlength="80"
+                    autocomplete="off"
+                    placeholder="Misalnya: Budi Santoso"
+                    required
+                  />
+                </div>
+                <div>
+                  <label class="label" for="user-phone-input">Nomor WhatsApp</label>
+                  <input
+                    class="field"
+                    id="user-phone-input"
+                    name="phone"
+                    type="tel"
+                    maxlength="22"
+                    autocomplete="off"
+                    placeholder="0812xxx atau 62812xxx"
+                    required
+                  />
+                </div>
+                <div class="user-add-submit">
+                  <button class="btn btn-primary" type="submit" id="user-submit-btn">Tambah pengguna</button>
+                </div>
+              </div>
+              <p class="hint">Format 08xxx atau +628xxx otomatis dinormalisasi menjadi 628xxx.</p>
+              <p class="error-text mt-2" id="user-form-error" role="alert"></p>
+            </form>
+
+            <div id="users-list" aria-live="polite" aria-busy="true">
+              <p class="muted">Memuat daftar pengguna...</p>
+            </div>
           </div>
         </section>
       </main>
@@ -130,6 +208,20 @@
         <button class="btn" type="button" id="confirm-cancel">Batal</button>
         <button class="btn btn-danger" type="button" id="confirm-ok"></button>
       </div>
+    </dialog>
+
+    <dialog id="edit-user-dialog" aria-labelledby="edit-user-title" closedby="any">
+      <form id="edit-user-form" novalidate>
+        <h2 id="edit-user-title">Edit nama pengguna</h2>
+        <p class="muted small" id="edit-user-phone" style="margin-bottom: 1rem"></p>
+        <label class="label" for="edit-user-name">Nama pengguna</label>
+        <input class="field" id="edit-user-name" name="name" type="text" maxlength="80" required />
+        <p class="error-text" id="edit-user-error" role="alert" style="min-height: 1.25rem; margin-top: 0.5rem"></p>
+        <div class="dialog-actions">
+          <button class="btn" type="button" id="edit-user-cancel">Batal</button>
+          <button class="btn btn-primary" type="submit" id="edit-user-save">Simpan nama</button>
+        </div>
+      </form>
     </dialog>
 
     <div id="toasts" role="status" aria-live="polite"></div>

@@ -1,4 +1,4 @@
-import { config } from './config.js';
+import { getActiveUserByPhone, normalizePhone } from './db.js';
 
 const PERSON_SERVERS = new Set(['s.whatsapp.net', 'c.us', 'lid']);
 
@@ -17,22 +17,21 @@ export function senderCandidates(key) {
   const out = [];
   for (const jid of raw) {
     const p = parse(jid);
-    if (p && !seen.has(p.user)) {
-      seen.add(p.user);
+    if (p && !seen.has(`${p.user}@${p.server}`)) {
+      seen.add(`${p.user}@${p.server}`);
       out.push(p);
     }
   }
   return out;
 }
 
-const allowedSet = new Set(config.allowed);
-
-export function isAllowedUser(user) {
-  return allowedSet.has(user);
+// Cari pengguna aktif di SQLite berdasarkan daftar kandidat JID (fail-closed jika tidak ada yang cocok).
+export function findActiveUserForCandidates(candidates) {
+  for (const c of candidates) {
+    const user = getActiveUserByPhone(c.user);
+    if (user) return user;
+  }
+  return null;
 }
 
-export function isAllowed(candidates) {
-  return candidates.some((c) => allowedSet.has(c.user));
-}
-
-export const numberToJid = (num) => `${num}@s.whatsapp.net`;
+export const numberToJid = (num) => `${normalizePhone(num)}@s.whatsapp.net`;

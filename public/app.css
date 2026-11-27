@@ -1,5 +1,5 @@
 /*
-  Arashiey Bot, dashboard operator tunggal. Hanya mode gelap.
+  Arashiey Bot, dashboard multi-pengguna. Hanya mode gelap.
   Arah: lembar catatan malam hari. Dasar hitam hangat, satu aksen kuning ambar
   yang hanya muncul di aksi utama, nomor tugas, dan cincin fokus.
   Warna status (merah belum, hijau selesai) mengikuti rekap WhatsApp.
@@ -192,6 +192,41 @@ select:disabled {
   font-size: 0.875rem;
 }
 
+/* Pemilih Pengguna */
+.user-switcher {
+  margin-bottom: 1.25rem;
+  padding: 1rem 1.25rem;
+}
+.user-switcher-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.user-switcher-field {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.user-switcher-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+@media (min-width: 640px) {
+  .user-switcher {
+    padding: 1rem 1.75rem;
+  }
+  .user-switcher-inner {
+    flex-direction: row;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 1.25rem;
+  }
+  .user-switcher-field {
+    max-width: 24rem;
+  }
+}
+
 /* Panel WhatsApp */
 .wa-layout {
   display: grid;
@@ -257,24 +292,25 @@ select:disabled {
 
 /* Tab */
 .tabs {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.25rem;
   border-bottom: 1px solid var(--line);
   margin: 0 0 1.25rem;
 }
 
 .tab {
-  flex: 1 1 0;
   min-height: 2.75rem;
-  padding: 0.5rem 0.25rem;
+  padding: 0.5rem 0.5rem;
   white-space: nowrap;
   background: none;
   border: 0;
   border-bottom: 3px solid transparent;
   color: var(--mute);
-  font: 600 1rem/1.2 var(--body);
+  font: 600 0.9375rem/1.2 var(--body);
   margin-bottom: -1px;
   border-radius: var(--r-sm) var(--r-sm) 0 0;
+  text-align: center;
 }
 .tab:hover {
   color: var(--fg);
@@ -285,9 +321,13 @@ select:disabled {
   border-bottom-color: var(--fg);
 }
 @media (min-width: 640px) {
+  .tabs {
+    display: flex;
+  }
   .tab {
     flex: 0 0 auto;
-    padding: 0.5rem 1.25rem;
+    padding: 0.5rem 1.125rem;
+    font-size: 1rem;
   }
 }
 
@@ -503,6 +543,78 @@ select.field {
 .state-box h3 {
   font-size: 1.125rem;
   margin-bottom: 0.375rem;
+}
+
+/* Panel Pengguna */
+.user-add-grid {
+  display: grid;
+  gap: 0.75rem;
+}
+.user-add-submit .btn {
+  width: 100%;
+}
+@media (min-width: 640px) {
+  .user-add-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    align-items: end;
+  }
+  .user-add-submit .btn {
+    width: auto;
+  }
+}
+
+.users-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--line);
+}
+
+.user-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem 0;
+  border-bottom: 1px solid var(--line);
+}
+@media (min-width: 640px) {
+  .user-row {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+}
+
+.user-info {
+  min-width: 0;
+  display: grid;
+  gap: 0.25rem;
+}
+
+.user-name-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.user-name {
+  font-family: var(--display);
+  font-size: 1.125rem;
+  font-weight: 700;
+}
+
+.user-meta {
+  color: var(--mute);
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.user-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
 }
 
 /* Pengingat */

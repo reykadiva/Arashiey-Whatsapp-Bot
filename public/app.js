@@ -62,17 +62,73 @@ function confirmDialog({ title, body, confirmLabel }) {
     const backdrop = (e) => {
       if (e.target === dialog) dialog.close();
     };
-    dialog.addEventListener('close', () => {
-      $('#confirm-ok').removeEventListener('click', ok);
-      $('#confirm-cancel').removeEventListener('click', cancel);
-      dialog.removeEventListener('click', backdrop);
-      resolve(answer);
-    }, { once: true });
+    dialog.addEventListener(
+      'close',
+      () => {
+        $('#confirm-ok').removeEventListener('click', ok);
+        $('#confirm-cancel').removeEventListener('click', cancel);
+        dialog.removeEventListener('click', backdrop);
+        resolve(answer);
+      },
+      { once: true },
+    );
     $('#confirm-ok').addEventListener('click', ok);
     $('#confirm-cancel').addEventListener('click', cancel);
     dialog.addEventListener('click', backdrop);
     dialog.showModal();
     $('#confirm-cancel').focus();
+  });
+}
+
+const editDialog = $('#edit-user-dialog');
+function openEditUserDialog(user) {
+  $('#edit-user-phone').textContent = `Nomor: +${user.phone}`;
+  const input = $('#edit-user-name');
+  const errEl = $('#edit-user-error');
+  const saveBtn = $('#edit-user-save');
+  input.value = user.name;
+  errEl.textContent = '';
+
+  return new Promise((resolve) => {
+    const cancel = () => editDialog.close();
+    const backdrop = (e) => {
+      if (e.target === editDialog) editDialog.close();
+    };
+    const submit = async (e) => {
+      e.preventDefault();
+      const name = input.value.trim();
+      if (!name) {
+        errEl.textContent = 'Nama pengguna tidak boleh kosong.';
+        input.focus();
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        const data = await api(`/api/users/${user.id}`, { method: 'PATCH', body: { name } });
+        editDialog.close();
+        resolve(data);
+      } catch (err) {
+        errEl.textContent = err.message;
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+
+    editDialog.addEventListener(
+      'close',
+      () => {
+        $('#edit-user-form').removeEventListener('submit', submit);
+        $('#edit-user-cancel').removeEventListener('click', cancel);
+        editDialog.removeEventListener('click', backdrop);
+        resolve(null);
+      },
+      { once: true },
+    );
+    $('#edit-user-form').addEventListener('submit', submit);
+    $('#edit-user-cancel').addEventListener('click', cancel);
+    editDialog.addEventListener('click', backdrop);
+    editDialog.showModal();
+    input.select();
   });
 }
 
@@ -84,23 +140,107 @@ function keepFocus(render) {
 }
 
 async function guarded(button, work) {
-  button.disabled = true;
+  if (button) button.disabled = true;
   try {
     await work();
   } catch (err) {
     toast(err.message, 'bad');
   } finally {
-    button.disabled = false;
+    if (button) button.disabled = false;
   }
 }
+
+/* State Pengguna Terpilih */
+
+let usersList = [];
+let selectedUserId = Number(localStorage.getItem('ab_selected_user_id')) || null;
+
+function selectedUser() {
+  return usersList.find((u) => u.id === selectedUserId) || null;
+}
+
+function setSelectedUserId(id) {
+  selectedUserId = id ? Number(id) : null;
+  if (selectedUserId) localStorage.setItem('ab_selected_user_id', String(selectedUserId));
+  else localStorage.removeItem('ab_selected_user_id');
+}
+
+function renderUserSwitcher() {
+  const select = $('#user-select');
+  const meta = $('#active-user-meta');
+  const usersBadge = $('#users-count');
+  usersBadge.hidden = usersList.length === 0;
+  usersBadge.textContent = usersList.length;
+
+  if (usersList.length === 0) {
+    setSelectedUserId(null);
+    select.disabled = true;
+    select.replaceChildren(h('option', { value: '' }, 'Belum ada pengguna terdaftar'));
+    meta.replaceChildren(
+      h(
+        'button',
+        {
+          class: 'btn btn-primary',
+          type: 'button',
+          onclick: () => {
+            showTab('pengguna');
+            $('#user-name-input')?.focus();
+          },
+        },
+        'Tambah pengguna pertama',
+      ),
+    );
+    return;
+  }
+
+  if (!selectedUser()) {
+    setSelectedUserId(usersList[0].id);
+  }
+  const current = selectedUser();
+  select.disabled = false;
+  select.replaceChildren(
+    ...usersList.map((u) =>
+      h(
+        'option',
+        { value: String(u.id), selected: u.id === current.id },
+        `${u.name} (+${u.phone})${u.is_active ? '' : ' [Nonaktif]'}`,
+      ),
+    ),
+  );
+
+  meta.replaceChildren(
+    h(
+      'span',
+      { class: `tag ${current.is_active ? 'tag-done' : 'tag-pending'}` },
+      current.is_active ? 'Akses aktif' : 'Akses nonaktif',
+    ),
+    h('span', { class: 'muted small' }, `JID: ${current.chat_jid || `${current.phone}@s.whatsapp.net`}`),
+  );
+}
+
+$('#user-select').addEventListener('change', async (e) => {
+  setSelectedUserId(Number(e.currentTarget.value));
+  lastTaskKey = '';
+  renderUserSwitcher();
+  renderUsersPanel(true);
+  await Promise.all([
+    refreshTasks(true),
+    !$('#panel-pengingat').hidden ? loadReminders() : Promise.resolve(),
+    !$('#panel-riwayat').hidden ? loadArchive() : Promise.resolve(),
+  ]);
+});
 
 /* Koneksi WhatsApp */
 
 const WA_COPY = {
   starting: ['Memulai', 'Menyiapkan koneksi WhatsApp.', 'warn'],
   connecting: ['Menyambung', 'Menghubungi server WhatsApp.', 'warn'],
-  qr: ['Menunggu scan QR', 'Di ponsel: WhatsApp, Perangkat tertaut, Tautkan perangkat, lalu arahkan kamera ke kode ini.', 'warn'],
-  open: ['Terhubung', 'Bot menerima dan membalas pesan dari nomor whitelist.', 'ok'],
+  qr: [
+    'Menunggu scan QR',
+    'Di ponsel: WhatsApp, Perangkat tertaut, Tautkan perangkat, lalu arahkan kamera ke kode ini.',
+    'warn',
+  ],
+  open: ['Terhubung', 'Bot menerima dan membalas pesan dari pengguna aktif.', 'ok'],
   reconnecting: ['Menyambung ulang', 'Koneksi terputus. Bot mencoba lagi otomatis.', 'warn'],
   logged_out: ['Sudah logout', 'Sesi dihapus dari server. Tekan Sambung ulang untuk mendapat QR baru.', 'bad'],
 };
@@ -109,7 +249,7 @@ let lastWaKey = '';
 
 function renderWa(data) {
   const { state, qr, me } = data.wa;
-  const key = JSON.stringify([state, qr, me, data.allowedCount]);
+  const key = JSON.stringify([state, qr, me, data.allowedCount, data.totalUsers]);
   if (key === lastWaKey) return;
   lastWaKey = key;
 
@@ -126,10 +266,14 @@ function renderWa(data) {
       ? h(
           'p',
           { class: 'notice' },
-          h('strong', {}, 'Whitelist kosong. '),
-          'Bot menolak semua pesan sampai ALLOWED_NUMBERS di .env diisi dan server dijalankan ulang.',
+          h('strong', {}, 'Tidak ada pengguna aktif. '),
+          'Bot menolak semua pesan (fail-closed) sampai ada pengguna aktif di tab Pengguna.',
         )
-      : h('p', { class: 'muted small' }, `Whitelist: ${data.allowedCount} nomor.`),
+      : h(
+          'p',
+          { class: 'muted small' },
+          `Pengguna aktif: ${data.allowedCount} dari ${data.totalUsers ?? data.allowedCount} terdaftar.`,
+        ),
     h(
       'div',
       { class: 'flex flex-wrap gap-2' },
@@ -202,6 +346,227 @@ async function refreshStatus() {
   }
 }
 
+/* Manajemen Pengguna */
+
+let lastUsersKey = '';
+
+function renderUsersPanel(force = false) {
+  const key = JSON.stringify([usersList, selectedUserId]);
+  if (key === lastUsersKey && !force) return;
+  lastUsersKey = key;
+
+  const container = $('#users-list');
+  container.setAttribute('aria-busy', 'false');
+
+  keepFocus(() => {
+    if (usersList.length === 0) {
+      container.replaceChildren(
+        h(
+          'div',
+          { class: 'state-box' },
+          h('h3', {}, 'Belum ada pengguna terdaftar'),
+          h(
+            'p',
+            { class: 'muted' },
+            'Tambahkan nama dan nomor WhatsApp di formulir atas agar bot mulai menerima pesan dari nomor tersebut.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    container.replaceChildren(
+      h(
+        'ul',
+        { class: 'users-list' },
+        usersList.map((u) => {
+          const isCurrent = u.id === selectedUserId;
+          return h(
+            'li',
+            { class: 'user-row' },
+            h(
+              'div',
+              { class: 'user-info' },
+              h(
+                'div',
+                { class: 'user-name-line' },
+                h('span', { class: 'user-name' }, u.name),
+                h(
+                  'span',
+                  { class: `tag ${u.is_active ? 'tag-done' : 'tag-pending'}` },
+                  u.is_active ? 'Aktif' : 'Nonaktif',
+                ),
+                isCurrent ? h('span', { class: 'tag', style: 'color: var(--accent)' }, 'Sedang dipilih') : null,
+              ),
+              h(
+                'p',
+                { class: 'user-meta' },
+                `+${u.phone} · ${u.pending_count ?? 0} tugas pending · Pengingat: ${
+                  u.reminder_enabled ? u.reminder_times.join(', ') : 'Mati'
+                }`,
+              ),
+            ),
+            h(
+              'div',
+              { class: 'user-actions' },
+              isCurrent
+                ? null
+                : h(
+                    'button',
+                    {
+                      class: 'btn',
+                      type: 'button',
+                      'data-focus': `user-pick-${u.id}`,
+                      onclick: async () => {
+                        setSelectedUserId(u.id);
+                        lastTaskKey = '';
+                        renderUserSwitcher();
+                        renderUsersPanel(true);
+                        await refreshTasks(true);
+                        toast(`Beralih ke akun ${u.name}.`);
+                      },
+                    },
+                    'Kelola tugas',
+                  ),
+              h(
+                'button',
+                {
+                  class: 'btn',
+                  type: 'button',
+                  'data-focus': `user-edit-${u.id}`,
+                  onclick: async () => {
+                    const updated = await openEditUserDialog(u);
+                    if (!updated) return;
+                    applyUsersResponse(updated.users);
+                    toast(`Nama diperbarui menjadi ${updated.user.name}.`, 'ok');
+                  },
+                },
+                'Edit nama',
+              ),
+              h(
+                'button',
+                {
+                  class: 'btn',
+                  type: 'button',
+                  'data-focus': `user-toggle-${u.id}`,
+                  onclick: (e) =>
+                    guarded(e.currentTarget, async () => {
+                      const next = !u.is_active;
+                      const data = await api(`/api/users/${u.id}`, {
+                        method: 'PATCH',
+                        body: { is_active: next },
+                      });
+                      applyUsersResponse(data.users);
+                      await refreshStatus();
+                      toast(
+                        next ? `Akses ${u.name} diaktifkan.` : `Akses ${u.name} dinonaktifkan.`,
+                        next ? 'ok' : 'info',
+                      );
+                    }),
+                },
+                u.is_active ? 'Nonaktifkan' : 'Aktifkan',
+              ),
+              h(
+                'button',
+                {
+                  class: 'btn btn-danger',
+                  type: 'button',
+                  'data-focus': `user-del-${u.id}`,
+                  onclick: async (e) => {
+                    const btn = e.currentTarget;
+                    const yes = await confirmDialog({
+                      title: `Hapus ${u.name}?`,
+                      body: `Seluruh sesi aktif, daftar tugas, dan riwayat milik +${u.phone} akan dihapus permanen.`,
+                      confirmLabel: 'Hapus pengguna',
+                    });
+                    if (!yes) return;
+                    await guarded(btn, async () => {
+                      const data = await api(`/api/users/${u.id}`, { method: 'DELETE' });
+                      applyUsersResponse(data.users);
+                      await Promise.all([refreshStatus(), refreshTasks(true)]);
+                      toast(`Pengguna ${u.name} dihapus.`);
+                    });
+                  },
+                },
+                'Hapus',
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+  });
+}
+
+function applyUsersResponse(users) {
+  usersList = users;
+  if (usersList.length === 0) {
+    setSelectedUserId(null);
+  } else if (!usersList.some((u) => u.id === selectedUserId)) {
+    setSelectedUserId(usersList[0].id);
+  }
+  renderUserSwitcher();
+  renderUsersPanel();
+}
+
+async function refreshUsers() {
+  try {
+    const data = await api('/api/users');
+    applyUsersResponse(data.users);
+  } catch (err) {
+    $('#users-list').setAttribute('aria-busy', 'false');
+    $('#users-list').replaceChildren(
+      h(
+        'div',
+        { class: 'state-box' },
+        h('h3', {}, 'Daftar pengguna gagal dimuat'),
+        h('p', { class: 'muted' }, err.message),
+        h('button', { class: 'btn', type: 'button', style: 'margin-top: 1rem', onclick: refreshUsers }, 'Coba lagi'),
+      ),
+    );
+  }
+}
+
+$('#user-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const nameInput = $('#user-name-input');
+  const phoneInput = $('#user-phone-input');
+  const errorEl = $('#user-form-error');
+  errorEl.textContent = '';
+
+  const name = nameInput.value.trim();
+  const phone = phoneInput.value.trim();
+  if (!name) {
+    errorEl.textContent = 'Isi nama pengguna dulu.';
+    nameInput.focus();
+    return;
+  }
+  if (!phone) {
+    errorEl.textContent = 'Isi nomor WhatsApp dulu.';
+    phoneInput.focus();
+    return;
+  }
+
+  const button = event.submitter || $('#user-submit-btn');
+  await guarded(button, async () => {
+    try {
+      const data = await api('/api/users', {
+        method: 'POST',
+        body: { name, phone },
+      });
+      setSelectedUserId(data.user.id);
+      applyUsersResponse(data.users);
+      nameInput.value = '';
+      phoneInput.value = '';
+      nameInput.focus();
+      await Promise.all([refreshStatus(), refreshTasks(true)]);
+      toast(`Pengguna ${data.user.name} (+${data.user.phone}) ditambahkan.`, 'ok');
+    } catch (err) {
+      errorEl.textContent = err.message;
+    }
+  });
+});
+
 /* Tugas aktif */
 
 let taskData = null;
@@ -243,18 +608,47 @@ function taskRow(task) {
   );
 }
 
+function renderNoUserTasks() {
+  taskData = null;
+  lastTaskKey = 'no-user';
+  $('#session-title').textContent = 'Belum ada pengguna';
+  $('#session-meta').textContent = 'Tambahkan pengguna terlebih dahulu di tab Pengguna.';
+  $('#reset-session').disabled = true;
+  $('#task-input').disabled = true;
+  $('#task-submit-btn').disabled = true;
+  $('#pending-count').hidden = true;
+  const list = $('#task-list');
+  list.setAttribute('aria-busy', 'false');
+  list.replaceChildren(
+    h(
+      'div',
+      { class: 'state-box' },
+      h('h3', {}, 'Belum ada pengguna yang dipilih'),
+      h(
+        'p',
+        { class: 'muted' },
+        'Buka tab Pengguna untuk menambahkan nama dan nomor WhatsApp sebelum mencatat tugas.',
+      ),
+    ),
+  );
+}
+
 function renderTasks(data, force = false) {
   taskData = data;
   const key = JSON.stringify(data);
   if (key === lastTaskKey && !force) return;
   lastTaskKey = key;
 
+  $('#task-input').disabled = false;
+  $('#task-submit-btn').disabled = false;
+
   const pending = data.tasks.filter((t) => t.status === 'pending').length;
   const done = data.tasks.length - pending;
-  $('#session-title').textContent = `Sesi aktif #${data.session.id}`;
+  const userLabel = data.user ? `${data.user.name} (+${data.user.phone})` : '';
+  $('#session-title').textContent = `Sesi aktif #${data.session.id} · ${data.user?.name || ''}`;
   $('#session-meta').textContent = data.tasks.length
-    ? `Dimulai ${fmtDate(data.session.created_at)}. ${done} dari ${data.tasks.length} tugas selesai.`
-    : `Dimulai ${fmtDate(data.session.created_at)}.`;
+    ? `${userLabel} · Dimulai ${fmtDate(data.session.created_at)}. ${done} dari ${data.tasks.length} tugas selesai.`
+    : `${userLabel} · Dimulai ${fmtDate(data.session.created_at)}.`;
   $('#reset-session').disabled = data.tasks.length === 0;
 
   const badge = $('#pending-count');
@@ -270,11 +664,11 @@ function renderTasks(data, force = false) {
         h(
           'div',
           { class: 'state-box' },
-          h('h3', {}, 'Belum ada tugas di sesi ini'),
+          h('h3', {}, `Belum ada tugas untuk ${data.user?.name || 'pengguna ini'}`),
           h(
             'p',
             { class: 'muted' },
-            'Ketik tugas di kolom atas, atau kirim pesan (termasuk pesan forward) dari nomor whitelist ke bot. Pesan itu otomatis masuk sebagai tugas pending.',
+            'Ketik tugas di kolom atas, atau kirim pesan WhatsApp (termasuk pesan forward) dari nomor pengguna ini ke bot.',
           ),
         ),
       );
@@ -284,11 +678,16 @@ function renderTasks(data, force = false) {
   });
 }
 
-async function refreshTasks() {
+async function refreshTasks(force = false) {
+  if (!selectedUserId) {
+    renderNoUserTasks();
+    return;
+  }
   try {
-    renderTasks(await api('/api/tasks'));
+    const data = await api(`/api/tasks?userId=${selectedUserId}`);
+    renderTasks(data, force);
   } catch (err) {
-    if (taskData) return;
+    if (taskData && !force) return;
     $('#task-list').setAttribute('aria-busy', 'false');
     $('#task-list').replaceChildren(
       h(
@@ -296,7 +695,11 @@ async function refreshTasks() {
         { class: 'state-box' },
         h('h3', {}, 'Tugas gagal dimuat'),
         h('p', { class: 'muted' }, err.message),
-        h('button', { class: 'btn', type: 'button', style: 'margin-top: 1rem', onclick: refreshTasks }, 'Coba lagi'),
+        h(
+          'button',
+          { class: 'btn', type: 'button', style: 'margin-top: 1rem', onclick: () => refreshTasks(true) },
+          'Coba lagi',
+        ),
       ),
     );
   }
@@ -305,22 +708,31 @@ async function refreshTasks() {
 async function setTaskStatus(task, status, input) {
   input.disabled = true;
   try {
-    renderTasks(await api(`/api/tasks/${task.id}`, { method: 'PATCH', body: { status } }), true);
+    renderTasks(
+      await api(`/api/tasks/${task.id}?userId=${selectedUserId}`, {
+        method: 'PATCH',
+        body: { status, userId: selectedUserId },
+      }),
+      true,
+    );
+    refreshUsers();
   } catch (err) {
     toast(err.message, 'bad');
-    await refreshTasks();
+    await refreshTasks(true);
   }
 }
 
 async function removeTask(task, button) {
   await guarded(button, async () => {
-    renderTasks(await api(`/api/tasks/${task.id}`, { method: 'DELETE' }), true);
+    renderTasks(await api(`/api/tasks/${task.id}?userId=${selectedUserId}`, { method: 'DELETE' }), true);
+    refreshUsers();
     toast(`Tugas ${task.n} dihapus.`);
   });
 }
 
 $('#task-form').addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (!selectedUserId) return;
   const input = $('#task-input');
   const errorEl = $('#task-form-error');
   errorEl.textContent = '';
@@ -333,9 +745,16 @@ $('#task-form').addEventListener('submit', async (event) => {
   const button = event.submitter || event.currentTarget.querySelector('button[type="submit"]');
   await guarded(button, async () => {
     try {
-      renderTasks(await api('/api/tasks', { method: 'POST', body: { text } }), true);
+      renderTasks(
+        await api(`/api/tasks?userId=${selectedUserId}`, {
+          method: 'POST',
+          body: { text, userId: selectedUserId },
+        }),
+        true,
+      );
       input.value = '';
       input.focus();
+      refreshUsers();
     } catch (err) {
       errorEl.textContent = err.message;
     }
@@ -343,30 +762,33 @@ $('#task-form').addEventListener('submit', async (event) => {
 });
 
 $('#reset-session').addEventListener('click', async (event) => {
-  if (!taskData?.tasks.length) return;
+  if (!taskData?.tasks.length || !selectedUserId) return;
   const button = event.currentTarget;
   const pending = taskData.tasks.filter((t) => t.status === 'pending').length;
   const yes = await confirmDialog({
-    title: 'Reset sesi ini?',
-    body: `${taskData.tasks.length} tugas (${pending} belum selesai) dipindah ke riwayat dan daftar dimulai dari kosong.`,
+    title: `Reset sesi ${taskData.user?.name || ''}?`,
+    body: `${taskData.tasks.length} tugas (${pending} belum selesai) dipindah ke riwayat pengguna ini dan sesi baru dimulai dari kosong.`,
     confirmLabel: 'Reset sesi',
   });
   if (!yes) return;
   await guarded(button, async () => {
-    const result = await api('/api/session/reset', { method: 'POST' });
+    const result = await api(`/api/session/reset?userId=${selectedUserId}`, {
+      method: 'POST',
+      body: { userId: selectedUserId },
+    });
     renderTasks(result, true);
+    refreshUsers();
     toast('Sesi lama diarsipkan, sesi baru dimulai.', 'ok');
-    archiveLoaded = false;
   });
 });
 
-/* Pengingat */
+/* Pengingat Per Pengguna */
 
 let reminder = null;
 
 function nextReminderText() {
   if (!reminder) return '';
-  if (!reminder.enabled) return 'Pengingat otomatis mati, tidak ada jadwal berikutnya.';
+  if (!reminder.enabled) return 'Pengingat otomatis mati untuk pengguna ini.';
   const nowJakarta = new Date(Date.now() + 7 * 3600 * 1000);
   const nowMin = nowJakarta.getUTCHours() * 60 + nowJakarta.getUTCMinutes();
   const mins = reminder.times.map((t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3)));
@@ -380,7 +802,7 @@ function nextReminderText() {
 
 function lastReminderText() {
   const last = reminder?.last;
-  if (!last) return 'Belum ada pengingat yang dikirim.';
+  if (!last) return 'Belum ada pengingat yang dikirim ke pengguna ini.';
   return last.ok
     ? `Terakhir terkirim ${fmtDate(last.at)} (${last.label}).`
     : `Pengiriman terakhir gagal ${fmtDate(last.at)}: ${last.error}`;
@@ -391,7 +813,19 @@ function renderReminders() {
   const body = $('#reminder-body');
   body.setAttribute('aria-busy', 'false');
 
-  const hasTargets = draft.targets.length > 0;
+  if (!draft) {
+    body.replaceChildren(
+      h(
+        'div',
+        { class: 'state-box' },
+        h('h3', {}, 'Belum ada pengguna yang dipilih'),
+        h('p', { class: 'muted' }, 'Tambahkan atau pilih pengguna terlebih dahulu untuk mengatur jadwal pengingat.'),
+      ),
+    );
+    return;
+  }
+
+  $('#reminder-subtitle').textContent = `Pengaturan pengingat untuk ${draft.name} (+${draft.phone}). Zona waktu Asia/Jakarta (WIB).`;
   const times = draft.times;
 
   keepFocus(() => {
@@ -469,27 +903,8 @@ function renderReminders() {
       h(
         'div',
         { class: 'mt-6' },
-        h('label', { class: 'label', for: 'rem-target' }, 'Kirim ke nomor'),
-        h(
-          'select',
-          {
-            class: 'field',
-            id: 'rem-target',
-            disabled: !hasTargets,
-            style: 'max-width: 20rem',
-            onchange: (e) => {
-              draft.target = e.currentTarget.value;
-            },
-          },
-          draft.targets.map((t) => h('option', { value: t.value, selected: t.value === draft.target }, t.label)),
-        ),
-        h(
-          'p',
-          { class: 'hint' },
-          hasTargets
-            ? 'Hanya nomor di ALLOWED_NUMBERS yang bisa dipilih. Nomor ditampilkan sebagian.'
-            : 'Belum ada nomor. Isi ALLOWED_NUMBERS di .env lalu jalankan ulang server.',
-        ),
+        h('p', { class: 'label' }, 'Tujuan pengiriman'),
+        h('p', { class: 'muted small' }, `${draft.name} (+${draft.phone}) · JID: ${draft.chat_jid}`),
       ),
 
       h(
@@ -509,13 +924,14 @@ function renderReminders() {
             type: 'button',
             onclick: (e) =>
               guarded(e.currentTarget, async () => {
-                const times = [...new Set(draft.times)];
-                reminder = await api('/api/reminders', {
+                const uniqueTimes = [...new Set(draft.times)];
+                reminder = await api(`/api/reminders?userId=${selectedUserId}`, {
                   method: 'PUT',
-                  body: { enabled: draft.enabled, times, target: draft.target },
+                  body: { userId: selectedUserId, enabled: draft.enabled, times: uniqueTimes },
                 });
                 renderReminders();
-                toast('Jadwal pengingat disimpan.', 'ok');
+                refreshUsers();
+                toast(`Jadwal pengingat ${draft.name} disimpan.`, 'ok');
               }),
           },
           'Simpan jadwal',
@@ -525,10 +941,12 @@ function renderReminders() {
           {
             class: 'btn',
             type: 'button',
-            disabled: !hasTargets,
             onclick: (e) =>
               guarded(e.currentTarget, async () => {
-                const result = await api('/api/reminders/test', { method: 'POST' });
+                const result = await api(`/api/reminders/test?userId=${selectedUserId}`, {
+                  method: 'POST',
+                  body: { userId: selectedUserId },
+                });
                 const { sent, reason, ...state } = result;
                 reminder = { ...reminder, last: state.last };
                 $('#last-reminder').textContent = lastReminderText();
@@ -541,19 +959,25 @@ function renderReminders() {
       h(
         'p',
         { class: 'hint' },
-        'Tes memakai jadwal dan nomor yang sudah disimpan, dan hanya terkirim jika ada tugas pending.',
+        'Tes dikirim ke JID/nomor pengguna terpilih dan hanya terkirim jika ada tugas pending di sesi aktifnya.',
       ),
     );
   });
 }
 
 async function loadReminders() {
+  const body = $('#reminder-body');
+  if (!selectedUserId) {
+    reminder = null;
+    renderReminders();
+    return;
+  }
   try {
-    reminder = await api('/api/reminders');
+    reminder = await api(`/api/reminders?userId=${selectedUserId}`);
     renderReminders();
   } catch (err) {
-    $('#reminder-body').setAttribute('aria-busy', 'false');
-    $('#reminder-body').replaceChildren(
+    body.setAttribute('aria-busy', 'false');
+    body.replaceChildren(
       h(
         'div',
         { class: 'state-box' },
@@ -565,9 +989,7 @@ async function loadReminders() {
   }
 }
 
-/* Riwayat */
-
-let archiveLoaded = false;
+/* Riwayat Per Pengguna */
 
 function archiveItem(session) {
   return h(
@@ -599,14 +1021,22 @@ function archiveItem(session) {
             h(
               'span',
               { class: 'task-text' },
-              h('span', { class: 'sr-only' }, `Tugas ${task.n}, ${task.status === 'done' ? 'selesai' : 'belum selesai'}: `),
+              h(
+                'span',
+                { class: 'sr-only' },
+                `Tugas ${task.n}, ${task.status === 'done' ? 'selesai' : 'belum selesai'}: `,
+              ),
               task.text,
             ),
           ),
           h(
             'div',
             { class: 'task-side' },
-            h('span', { class: `tag ${task.status === 'done' ? 'tag-done' : 'tag-pending'}` }, task.status === 'done' ? 'Selesai' : 'Belum'),
+            h(
+              'span',
+              { class: `tag ${task.status === 'done' ? 'tag-done' : 'tag-pending'}` },
+              task.status === 'done' ? 'Selesai' : 'Belum',
+            ),
           ),
         ),
       ),
@@ -616,17 +1046,33 @@ function archiveItem(session) {
 
 async function loadArchive() {
   const body = $('#archive-body');
-  try {
-    const { sessions } = await api('/api/sessions/archived');
+  if (!selectedUserId) {
     body.setAttribute('aria-busy', 'false');
-    archiveLoaded = true;
+    body.replaceChildren(
+      h(
+        'div',
+        { class: 'state-box' },
+        h('h3', {}, 'Belum ada pengguna yang dipilih'),
+        h('p', { class: 'muted' }, 'Pilih pengguna terlebih dahulu untuk melihat riwayat sesinya.'),
+      ),
+    );
+    return;
+  }
+  try {
+    const { user, sessions } = await api(`/api/sessions/archived?userId=${selectedUserId}`);
+    body.setAttribute('aria-busy', 'false');
+    $('#archive-subtitle').textContent = `Sesi yang diarsipkan milik ${user.name} (+${user.phone}), maksimal 50 sesi terakhir.`;
     if (sessions.length === 0) {
       body.replaceChildren(
         h(
           'div',
           { class: 'state-box' },
-          h('h3', {}, 'Belum ada sesi yang diarsipkan'),
-          h('p', { class: 'muted' }, 'Sesi masuk ke sini setelah Anda menekan Reset sesi atau mengirim perintah reset ke bot.'),
+          h('h3', {}, `Belum ada riwayat sesi untuk ${user.name}`),
+          h(
+            'p',
+            { class: 'muted' },
+            'Sesi masuk ke sini setelah Anda menekan Reset sesi atau pengguna mengirim perintah reset ke bot.',
+          ),
         ),
       );
       return;
@@ -648,7 +1094,7 @@ async function loadArchive() {
 
 /* Tab */
 
-const TABS = ['tugas', 'pengingat', 'riwayat'];
+const TABS = ['tugas', 'pengingat', 'riwayat', 'pengguna'];
 
 function showTab(name, { focus = false } = {}) {
   if (!TABS.includes(name)) name = 'tugas';
@@ -663,6 +1109,7 @@ function showTab(name, { focus = false } = {}) {
   if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
   if (name === 'pengingat') loadReminders();
   if (name === 'riwayat') loadArchive();
+  if (name === 'pengguna') renderUsersPanel(true);
 }
 
 for (const t of TABS) {
@@ -689,13 +1136,18 @@ $('#logout-dashboard').addEventListener('click', async (e) => {
 
 /* Mulai */
 
-showTab(location.hash.slice(1));
-refreshStatus();
-refreshTasks();
+async function boot() {
+  await refreshUsers();
+  showTab(location.hash.slice(1));
+  await Promise.all([refreshStatus(), refreshTasks()]);
+}
+
+boot();
 
 setInterval(() => {
   if (document.hidden) return;
   refreshStatus();
+  refreshUsers();
   refreshTasks();
   if (!$('#panel-pengingat').hidden && reminder) {
     const el = $('#next-reminder');
@@ -706,6 +1158,7 @@ setInterval(() => {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     refreshStatus();
+    refreshUsers();
     refreshTasks();
   }
 });

@@ -8,7 +8,8 @@ import makeWASocket, {
 import QRCode from 'qrcode';
 import { config, log } from './config.js';
 import { handleText } from './bot.js';
-import { isAllowed, numberToJid, senderCandidates } from './jid.js';
+import { getActiveUserByPhone, updateUserChatJid } from './db.js';
+import { findActiveUserForCandidates, numberToJid, senderCandidates } from './jid.js';
 
 export const status = { state: 'starting', qr: null, me: null, updatedAt: Date.now() };
 
@@ -50,18 +51,35 @@ function extractText(message) {
   );
 }
 
-async function resolveAllowed(s, candidates) {
-  if (isAllowed(candidates)) return true;
+async function resolveActiveUser(s, candidates) {
+  const direct = findActiveUserForCandidates(candidates);
+  if (direct) return direct;
+
   // Pesan hanya membawa LID: cari nomor telepon dari pemetaan LID bawaan Baileys.
   for (const c of candidates.filter((x) => x.server === 'lid')) {
     try {
       const pn = await s.signalRepository?.lidMapping?.getPNForLID?.(`${c.user}@lid`);
-      if (pn && isAllowed([{ user: pn.split('@')[0].split(':')[0] }])) return true;
+      if (pn) {
+        const cleanPn = pn.split('@')[0].split(':')[0];
+        const user = getActiveUserByPhone(cleanPn);
+        if (user) return user;
+      }
     } catch (err) {
       log.debug({ err }, 'lookup LID gagal');
     }
   }
-  return false;
+  return null;
+}
+
+function resolveUserChatJid(key, user) {
+  const remote = key.remoteJid || '';
+  // Jika pesan berasal dari chat pribadi (s.whatsapp.net / lid / c.us), simpan JID chat pribadi tersebut.
+  if (remote && !remote.endsWith('@g.us') && remote !== 'status@broadcast') {
+    const alt = key.remoteJidAlt || '';
+    if (alt.endsWith('@s.whatsapp.net')) return alt;
+    return remote;
+  }
+  return user.chat_jid || numberToJid(user.phone);
 }
 
 async function onMessage(s, m) {
@@ -77,12 +95,21 @@ async function onMessage(s, m) {
   if (!text.trim()) return;
 
   const candidates = senderCandidates(key);
-  if (!(await resolveAllowed(s, candidates))) {
-    log.info({ sender: candidates.map((c) => `${c.user}@${c.server}`) }, 'pesan ditolak: pengirim tidak ada di whitelist');
+  const user = await resolveActiveUser(s, candidates);
+  if (!user) {
+    log.info(
+      { sender: candidates.map((c) => `${c.user}@${c.server}`) },
+      'pesan ditolak: pengirim tidak terdaftar atau nonaktif',
+    );
     return;
   }
 
-  const reply = handleText(text);
+  const chatJid = resolveUserChatJid(key, user);
+  if (chatJid && chatJid !== user.chat_jid) {
+    updateUserChatJid(user.id, chatJid);
+  }
+
+  const reply = handleText(user.id, text);
   if (reply) await s.sendMessage(key.remoteJid, { text: reply });
 }
 
@@ -177,4 +204,18 @@ export async function sendText(jid, text) {
   await sock.sendMessage(jid, { text });
 }
 
-export const sendToNumber = (num, text) => sendText(numberToJid(num), text);
+export async function sendToUser(user, text) {
+  const targetJid = user.chat_jid || numberToJid(user.phone);
+  await sendText(targetJid, text);
+}
+
+export async function sendDocument(jid, filePath, fileName, caption = '') {
+  if (!sock || status.state !== 'open') throw new Error('WhatsApp belum terhubung');
+  const buffer = await fs.readFile(filePath);
+  await sock.sendMessage(jid, {
+    document: buffer,
+    fileName,
+    mimetype: 'application/x-sqlite3',
+    caption,
+  });
+}

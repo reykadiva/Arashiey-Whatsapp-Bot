@@ -13,6 +13,7 @@ export const config = {
   timezone: 'Asia/Jakarta',
   allowed: parseNumbers(process.env.ALLOWED_NUMBERS),
   reminderTarget: (process.env.REMINDER_TARGET || '').replace(/\D/g, ''),
+  backupTarget: (process.env.BACKUP_TARGET || '').replace(/\D/g, ''),
 };
 
 function parseNumbers(raw = '') {

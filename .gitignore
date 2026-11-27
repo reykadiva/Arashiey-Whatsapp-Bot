@@ -8,4 +8,7 @@ auth_info/
 *.sqlite3
 *.sqlite-shm
 *.sqlite-wal
+*backup*.db*
+*.tmp
+*.zip
 *.log

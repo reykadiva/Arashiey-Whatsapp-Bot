@@ -1,93 +1,197 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import cron from 'node-cron';
 import { config, log } from './config.js';
-import { getSetting, setSetting } from './db.js';
+import {
+  createBackupSnapshot,
+  getUserById,
+  getUserByPhone,
+  listActiveUsers,
+  normalizePhone,
+  recordUserReminderResult,
+  updateUserReminders,
+} from './db.js';
 import { pendingReminder } from './bot.js';
-import { sendToNumber } from './whatsapp.js';
+import { numberToJid } from './jid.js';
+import { sendDocument, sendToUser } from './whatsapp.js';
 
-const DEFAULT_TIMES = ['08:30', '14:00', '20:00'];
-const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-const MAX_TIMES = 12;
+let reminderJob = null;
+let backupJob = null;
+let lastTickKey = '';
+let tickRunning = false;
 
-let jobs = [];
+const jakartaTimeFormatter = new Intl.DateTimeFormat('en-GB', {
+  timeZone: config.timezone,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
 
-function resolveTarget(saved) {
-  if (saved && config.allowed.includes(saved)) return saved;
-  if (config.reminderTarget && config.allowed.includes(config.reminderTarget)) return config.reminderTarget;
-  return config.allowed[0] || '';
+function currentJakartaSlot(date = new Date()) {
+  const parts = Object.fromEntries(jakartaTimeFormatter.formatToParts(date).map((p) => [p.type, p.value]));
+  const hhmm = `${parts.hour}:${parts.minute}`;
+  const key = `${parts.year}-${parts.month}-${parts.day} ${hhmm}`;
+  const stamp = `${parts.year}${parts.month}${parts.day}-${parts.hour}${parts.minute}`;
+  return { hhmm, key, stamp };
 }
 
-export function getReminderSettings() {
-  let times = DEFAULT_TIMES;
-  try {
-    const parsed = JSON.parse(getSetting('reminder_times', 'null'));
-    if (Array.isArray(parsed) && parsed.every((t) => TIME_RE.test(t))) times = parsed;
-  } catch {
-    // Nilai rusak di DB: pakai jadwal default.
-  }
-  let last = null;
-  try {
-    last = JSON.parse(getSetting('reminder_last', 'null'));
-  } catch {
-    last = null;
-  }
+// Jeda acak 3.000 - 8.000 ms antar pengiriman pengguna untuk mencegah deteksi spam WhatsApp.
+export function randomAntiBanDelayMs() {
+  return Math.floor(3000 + Math.random() * 5001);
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export function getUserReminderState(userId) {
+  const user = getUserById(userId);
+  if (!user) throw new Error('Pengguna tidak ditemukan.');
   return {
-    enabled: getSetting('reminder_enabled', '1') === '1',
-    times,
-    target: resolveTarget(getSetting('reminder_target', '')),
-    last,
+    userId: user.id,
+    name: user.name,
+    phone: user.phone,
+    chat_jid: user.chat_jid || numberToJid(user.phone),
+    is_active: user.is_active,
+    enabled: user.reminder_enabled,
+    times: user.reminder_times,
+    last: user.reminder_last,
+    timezone: config.timezone,
   };
 }
 
-export function saveReminderSettings({ enabled, times, target }) {
-  if (typeof enabled !== 'boolean') throw new Error('Status pengingat tidak valid');
-  if (!Array.isArray(times) || times.length === 0) throw new Error('Isi minimal satu jam pengingat');
-  if (!times.every((t) => typeof t === 'string' && TIME_RE.test(t))) throw new Error('Format jam harus HH:MM');
-  const unique = [...new Set(times)].sort();
-  if (unique.length > MAX_TIMES) throw new Error(`Maksimal ${MAX_TIMES} jam pengingat`);
-  if (target && !config.allowed.includes(target)) throw new Error('Nomor tujuan tidak ada di whitelist');
-
-  setSetting('reminder_enabled', enabled ? '1' : '0');
-  setSetting('reminder_times', JSON.stringify(unique));
-  setSetting('reminder_target', target || '');
-  applySchedule();
+export function saveUserReminderSettings(userId, { enabled, times }) {
+  updateUserReminders(userId, { enabled, times });
+  return getUserReminderState(userId);
 }
 
-export async function runReminder({ label, force = false }) {
-  const settings = getReminderSettings();
-  if (!force && !settings.enabled) return { sent: false, reason: 'Pengingat dimatikan' };
+export async function runUserReminder(userId, { label, force = false } = {}) {
+  const user = getUserById(userId);
+  if (!user) return { sent: false, reason: 'Pengguna tidak ditemukan.' };
+  if (!force && !user.is_active) return { sent: false, reason: 'Akses pengguna sedang nonaktif.' };
+  if (!force && !user.reminder_enabled) return { sent: false, reason: 'Pengingat pengguna dimatikan.' };
 
-  const text = pendingReminder(label);
-  if (!text) return { sent: false, reason: 'Tidak ada tugas pending di sesi aktif' };
-  if (!settings.target) return { sent: false, reason: 'Belum ada nomor tujuan. Isi ALLOWED_NUMBERS di .env' };
+  const text = pendingReminder(user.id, label);
+  if (!text) return { sent: false, reason: 'Tidak ada tugas pending di sesi aktif pengguna ini.' };
 
-  const record = { at: new Date().toISOString(), label, ok: true, error: null };
+  const targetJid = user.chat_jid || numberToJid(user.phone);
+  const record = { at: new Date().toISOString(), label, target: targetJid, ok: true, error: null };
   try {
-    await sendToNumber(settings.target, text);
+    await sendToUser(user, text);
   } catch (err) {
     record.ok = false;
     record.error = err.message;
   }
-  setSetting('reminder_last', JSON.stringify(record));
+  recordUserReminderResult(user.id, record);
   if (!record.ok) {
-    log.warn({ err: record.error }, 'pengingat gagal terkirim');
+    log.warn({ userId: user.id, phone: user.phone, err: record.error }, 'pengingat gagal terkirim');
     return { sent: false, reason: record.error };
   }
+  log.info({ userId: user.id, phone: user.phone, label }, 'pengingat terkirim');
   return { sent: true };
 }
 
-export function applySchedule() {
-  for (const job of jobs) job.stop();
-  jobs = [];
-  const { times } = getReminderSettings();
-  for (const time of times) {
-    const [hh, mm] = time.split(':').map(Number);
-    jobs.push(
-      cron.schedule(
-        `${mm} ${hh} * * *`,
-        () => runReminder({ label: `${time} WIB` }).catch((err) => log.error({ err }, 'pengingat error')),
-        { timezone: config.timezone },
-      ),
-    );
+function resolveBackupRecipient() {
+  const envPhone = normalizePhone(config.backupTarget);
+  if (envPhone) {
+    const matched = getUserByPhone(envPhone);
+    return {
+      jid: matched?.chat_jid || numberToJid(envPhone),
+      label: matched ? `${matched.name} (+${matched.phone})` : `+${envPhone}`,
+    };
   }
-  log.info({ times }, 'jadwal pengingat aktif');
+  const firstActive = listActiveUsers()[0];
+  if (!firstActive) return null;
+  return {
+    jid: firstActive.chat_jid || numberToJid(firstActive.phone),
+    label: `${firstActive.name} (+${firstActive.phone})`,
+  };
+}
+
+export async function runWeeklyBackup() {
+  const recipient = resolveBackupRecipient();
+  if (!recipient) {
+    log.warn('auto-backup mingguan dilewati: tidak ada BACKUP_TARGET maupun pengguna aktif');
+    return { sent: false, reason: 'Tidak ada nomor tujuan backup.' };
+  }
+
+  const { stamp } = currentJakartaSlot();
+  const fileName = `arashiey-bot-backup-${stamp}.db`;
+  const tempPath = path.join(os.tmpdir(), `${fileName}-${process.pid}-${Date.now()}`);
+
+  try {
+    await createBackupSnapshot(tempPath);
+    await sendDocument(
+      recipient.jid,
+      tempPath,
+      fileName,
+      `Backup otomatis mingguan database Arashiey Bot (${stamp} WIB).`,
+    );
+    log.info({ target: recipient.label, fileName }, 'auto-backup mingguan terkirim');
+    return { sent: true, target: recipient.label, fileName };
+  } catch (err) {
+    log.error({ err, target: recipient.label }, 'auto-backup mingguan gagal');
+    return { sent: false, reason: err.message };
+  } finally {
+    await fs.rm(tempPath, { force: true }).catch(() => {});
+  }
+}
+
+async function tick() {
+  const { hhmm, key } = currentJakartaSlot();
+  if (key === lastTickKey || tickRunning) return;
+  lastTickKey = key;
+  tickRunning = true;
+
+  try {
+    const dueUsers = listActiveUsers().filter(
+      (user) => user.reminder_enabled && user.reminder_times.includes(hhmm),
+    );
+
+    let sentOrAttempted = 0;
+    for (const user of dueUsers) {
+      // Hanya beri jeda jika sudah ada pengiriman sebelumnya pada menit yang sama, dan user ini punya tugas pending.
+      if (sentOrAttempted > 0 && pendingReminder(user.id, `${hhmm} WIB`)) {
+        const delay = randomAntiBanDelayMs();
+        log.info({ nextUserId: user.id, delayMs: delay }, 'jeda anti-ban sebelum pengingat berikutnya');
+        await sleep(delay);
+      }
+      try {
+        const result = await runUserReminder(user.id, { label: `${hhmm} WIB` });
+        if (result.sent || result.reason === 'WhatsApp belum terhubung') {
+          sentOrAttempted++;
+        }
+      } catch (err) {
+        log.error({ err, userId: user.id }, 'pengingat pengguna gagal dijalankan');
+      }
+    }
+  } finally {
+    tickRunning = false;
+  }
+}
+
+export function applySchedule() {
+  if (reminderJob) reminderJob.stop();
+  if (backupJob) backupJob.stop();
+
+  reminderJob = cron.schedule(
+    '* * * * *',
+    () => {
+      tick().catch((err) => log.error({ err }, 'tick scheduler error'));
+    },
+    { timezone: config.timezone },
+  );
+
+  // Auto-backup mingguan setiap hari Minggu pukul 03:00 WIB.
+  backupJob = cron.schedule(
+    '0 3 * * 0',
+    () => {
+      runWeeklyBackup().catch((err) => log.error({ err }, 'weekly backup error'));
+    },
+    { timezone: config.timezone },
+  );
+
+  log.info({ timezone: config.timezone }, 'scheduler pengingat multi-pengguna & auto-backup mingguan aktif');
 }
