@@ -426,6 +426,34 @@ select:disabled {
 select.field {
   padding-right: 2rem;
 }
+textarea.task-textarea {
+  field-sizing: content;
+  min-height: 2.75rem;
+  max-height: 11rem;
+  resize: vertical;
+}
+
+.section-divider {
+  border-top: 1px solid var(--line);
+  margin: 1.75rem 0 1.5rem;
+}
+
+.oneoff-grid {
+  display: grid;
+  gap: 0.75rem;
+}
+.oneoff-submit .btn {
+  width: 100%;
+}
+@media (min-width: 640px) {
+  .oneoff-grid {
+    grid-template-columns: 12rem minmax(0, 1fr) auto;
+    align-items: end;
+  }
+  .oneoff-submit .btn {
+    width: auto;
+  }
+}
 
 .label {
   display: block;

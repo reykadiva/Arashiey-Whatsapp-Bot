@@ -97,23 +97,26 @@
                 <h2 class="text-2xl" id="session-title">Sesi aktif</h2>
                 <p class="muted small" id="session-meta">Memuat sesi...</p>
               </div>
-              <button class="btn btn-danger" type="button" id="reset-session" disabled>Reset sesi</button>
+              <div class="flex flex-wrap items-center gap-2">
+                <button class="btn" type="button" id="tidy-session" disabled>Rapihin sesi</button>
+                <button class="btn btn-danger" type="button" id="reset-session" disabled>Reset sesi</button>
+              </div>
             </div>
           </div>
           <div class="panel-body">
             <form id="task-form" class="mb-6" novalidate>
               <label class="label" for="task-input">Tugas baru</label>
-              <div class="flex flex-col gap-2 sm:flex-row">
-                <input
-                  class="field"
+              <div class="flex flex-col gap-2 sm:flex-row sm:items-start">
+                <textarea
+                  class="field task-textarea"
                   id="task-input"
                   name="text"
-                  type="text"
-                  maxlength="1000"
+                  rows="1"
+                  maxlength="4000"
                   autocomplete="off"
-                  placeholder="Tulis tugas, lalu tekan Enter"
+                  placeholder="Tulis tugas lalu tekan Enter (Shift+Enter atau tempel daftar beberapa baris untuk borongan)"
                   aria-describedby="task-form-error"
-                />
+                ></textarea>
                 <button class="btn btn-primary sm:shrink-0" type="submit" id="task-submit-btn">Tambah tugas</button>
               </div>
               <p class="error-text mt-2" id="task-form-error" role="alert"></p>

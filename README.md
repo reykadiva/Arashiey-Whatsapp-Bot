@@ -4,12 +4,12 @@ A lightweight multi-user WhatsApp task automation bot and dark-mode web dashboar
 
 ## Overview & Workflow
 
-Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persists per-user task sessions, reminder schedules, and access controls in SQLite (`better-sqlite3`).
+Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persists per-user task sessions, daily reminder schedules, one-off reminders, and access controls in SQLite (`better-sqlite3`).
 
-1. **Multi-User Isolation:** Each registered user has an isolated active session, task list, reminder schedule, and session archive. Users can be added, renamed, enabled/disabled, or deleted live from the Web Dashboard without editing `.env` or restarting the server.
-2. **Capture:** Any regular or forwarded message (including media captions) from an active registered user is automatically recorded as a `pending` task in that user's active session.
-3. **Recap & Self-Service Chat Commands:** The bot replies immediately with a numbered task list (`❌` for pending, `✅` for done). Users can complete, undo (`batal`), edit (`edit`), delete (`hapus`), reset sessions, or configure their own reminder times (`jam`) directly via WhatsApp chat.
-4. **Anti-Ban Scheduled Reminders:** A timezone-aware (`Asia/Jakarta` / WIB) scheduler checks per-user schedules every minute. When multiple users share the same reminder minute, messages are sent sequentially with a randomized 3 to 8 second delay between users.
+1. **Multi-User Isolation:** Each registered user has an isolated active session, task list, daily reminder schedule, one-off reminder queue, and session archive. Users can be added, renamed, enabled/disabled, or deleted live from the Web Dashboard without editing `.env` or restarting the server.
+2. **Single & Multi-Line Capture:** Regular or forwarded messages (including multi-line shopping lists or captioned media) from an active user are recorded into that user's active session. Multi-line messages are split automatically per non-empty line with simple list prefixes (`- `, `• `, `1. `, `2) `, `[ ] `) stripped cleanly.
+3. **Bulk Actions & Session Tidying (`rapihin`):** Users can complete, undo (`batal`), or delete (`hapus`) single or multiple task numbers in one transaction (`1 2 3 ok`, `1,2 hapus`), edit task text (`1 edit ...`), reset sessions, or run `rapihin` to archive completed (`done`) tasks while carrying remaining `pending` tasks into a fresh session renumbered from `1`.
+4. **Daily & One-Off Reminders (Anti-Ban):** A timezone-aware (`Asia/Jakarta` / WIB) scheduler checks both recurring daily schedules and `one_off_reminders` (`ingetin 30m ...`, `ingetin 16:30 ...`) every minute, dispatching due messages sequentially with a randomized 3 to 8 second anti-ban delay between deliveries.
 5. **WAL-Safe Database Backup:** Admins can download an instant SQLite snapshot (`db.backup`) from the dashboard, and an automated weekly job sends a snapshot every Sunday at `03:00` WIB as a WhatsApp document to `BACKUP_TARGET` (or the first active user).
 
 ## Key Features
@@ -18,15 +18,18 @@ Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persist
 - **Baileys v7 Bridge:** Uses `useMultiFileAuthState` in `auth_info/` with automatic reconnection (stops only on `loggedOut`) and live QR code generation (Data URL for the dashboard + terminal fallback).
 - **Baileys v7 JID Normalization & `chat_jid` Tracking:** Supports `remoteJid`, `remoteJidAlt`, `participant`, and `participantAlt` for private and group chats, with LID-to-phone-number lookup fallback. Automatically stores each user's latest `chat_jid` for reliable reminder delivery.
 - **Dynamic SQLite Whitelist (Fail-Closed):** Evaluates `is_active = 1` directly from the `users` table on every incoming message. If no active users exist, all incoming messages are rejected.
-- **Automatic Legacy Migration & Initial Seed:** Safe automatic schema migration for older single-user `bot.db` files. Seeds initial users from `ALLOWED_NUMBERS` in `.env` when the `users` table is empty on startup.
-- **Self-Service Chat UX:** Full Indonesian command set for task editing, undoing completion, help menu, and personal reminder configuration (`jam`, `jam on`, `jam off`, `jam HH:MM ...`).
-- **Anti-Ban Staggered Delivery:** Sequential reminder dispatch with a random 3-8 second delay between users scheduled at the same minute.
+- **Automatic Schema Migration & Initial Seed:** Safe automatic schema migration for older `bot.db` files (including `users` and `one_off_reminders`). Seeds initial users from `ALLOWED_NUMBERS` in `.env` when `users` is empty on startup.
+- **Bulk Commands & Multi-Line Splitting:** Supports multi-number operations (`1 2 3 ok`, `1,2,3 oke`, `1 2 hapus`, `1 2 batal`) with deduplication in a single SQLite transaction, plus automatic line-by-line splitting for multi-line messages.
+- **Session Tidying (`rapihin`):** Archives completed tasks to session history while moving unfinished `pending` tasks into a new active session numbered cleanly from `1`.
+- **One-Off Reminders (`ingetin`):** Supports relative durations (`30m`, `2j`, `1j30m`) and specific WIB 24-hour times (`16:30` or `16.30`, automatically rolling over to tomorrow if the time has already passed today), plus listing and bulk cancellation.
+- **Anti-Ban Staggered Delivery:** Sequential dispatch with a random 3-8 second delay whenever multiple daily or one-off reminders are due in the same minute.
 
 ### Web Dashboard
 - **Password-Protected with Login Rate Limiting:** Guarded by `DASHBOARD_PASSWORD` using `HttpOnly`, `SameSite=Strict` session cookies. Limits failed login attempts to a maximum of 5 per IP within a 15-minute window (`HTTP 429`), resetting automatically on a successful login or after the window expires.
 - **Multi-User Management (`Pengguna` Tab):** Add users with automatic phone normalization (`08xxx` or `+628xxx` to `628xxx`), edit user names, toggle active access instantly, or delete users.
-- **Account Switcher:** Switch between registered users to inspect and manage their active tasks, personal reminder schedules (including manual test reminders), and archived session history.
-- **One-Click & Weekly Automated Backup:** Download a WAL-safe SQLite snapshot directly via the `Unduh Backup` button in the top bar, plus automated weekly WhatsApp document backups every Sunday at `03:00` WIB.
+- **Account Switcher & Session Controls:** Switch between registered users to add single/multi-line tasks, toggle completion, delete tasks, tidy completed tasks (`Rapihin sesi`), or archive the entire session (`Reset sesi`).
+- **Daily & One-Off Reminder Management (`Pengingat` Tab):** Configure recurring daily `HH:MM` WIB schedules, send manual test reminders, and view, schedule, or cancel active one-off reminders per user.
+- **One-Click & Weekly Automated Backup:** Download a WAL-safe SQLite snapshot directly via `Unduh Backup` in the top bar, plus automated weekly WhatsApp document backups every Sunday at `03:00` WIB.
 - **Zero-Bundler Dark UI:** Served directly by Express from `public/` using semantic HTML, custom CSS, Tailwind CSS CDN, and vanilla JavaScript.
 
 ## Tech Stack
@@ -37,7 +40,7 @@ Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persist
 | **Web Server** | `express` (`^5.3.0`) | Static hosting & REST API |
 | **WhatsApp** | `@whiskeysockets/baileys` (`^7.0.0-rc14`) | WhatsApp Web socket & auth state |
 | **Database** | `better-sqlite3` (`^13.2.0`) | Synchronous SQLite persistence & `db.backup()` snapshots |
-| **Scheduler** | `node-cron` (`^4.6.0`) | Timezone-aware (`Asia/Jakarta`) reminders & weekly backup |
+| **Scheduler** | `node-cron` (`^4.6.0`) | Timezone-aware (`Asia/Jakarta`) daily, one-off & weekly jobs |
 | **QR Code** | `qrcode` (`^1.5.4`) | Data URL & terminal QR rendering |
 | **Logging** | `pino` (`^10.4.0`) | Structured JSON logging |
 | **Config** | `dotenv` (`^18.0.10`) | `.env` environment loading |
@@ -55,11 +58,12 @@ Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persist
 │   └── login.js            # Login form handler
 ├── src/                    # Backend modules
 │   ├── auth.js             # Cookie session store and 15-minute IP login rate limiter
-│   ├── bot.js              # Per-user Indonesian command parser and recap formatter
+│   ├── bot.js              # Per-user Indonesian command parser, bulk & ingetin handlers
 │   ├── config.js           # Environment config and Pino logger
-│   ├── db.js               # SQLite schema, auto-migration, users, sessions, tasks, backup
+│   ├── db.js               # SQLite schema, auto-migration, users, sessions, tasks, one-off, backup
 │   ├── jid.js              # Baileys v7 JID normalization and dynamic SQLite user lookup
-│   ├── scheduler.js        # Anti-ban per-user reminder cron & Sunday 03:00 WIB auto-backup
+│   ├── scheduler.js        # Anti-ban daily & one-off reminder cron + Sunday 03:00 WIB backup
+│   ├── time.js             # Asia/Jakarta (WIB) wall-clock & relative/clock schedule parser
 │   └── whatsapp.js         # Baileys socket lifecycle, QR, message listener, document sender
 ├── .env.example            # Environment variable template
 ├── .gitignore              # Ignores dependencies, secrets, auth, and DB/backup files
@@ -73,16 +77,21 @@ Send messages from an active registered user's WhatsApp number (messages from th
 
 | Command | Example | Description |
 | :--- | :--- | :--- |
-| *Any text / forward* | `Beli token listrik` | Adds a new `pending` task to the user's active session and replies with the numbered recap. |
-| `<nomor> ok` / `<nomor> oke` | `1 ok` | Marks task #1 as `done` (`✅`) and sends the updated recap. |
-| `<nomor> batal` | `1 batal` | Reverts task #1 from `done` back to `pending` (`❌`) and sends the updated recap. |
+| *Single / multi-line text* | `- Beli beras`<br>`- Telur ayam` | Adds one or multiple `pending` tasks (stripping list prefixes) and replies once with the latest recap. |
+| `<nomor...> ok` / `oke` | `1 ok` / `1 2 3 ok` / `1,2,3 oke` | Marks one or multiple tasks as `done` (`✅`) in one transaction and reports any invalid numbers. |
+| `<nomor...> batal` | `1 batal` / `1 2 batal` | Reverts one or multiple tasks from `done` back to `pending` (`❌`). |
 | `<nomor> edit <teks baru>` | `1 edit beli kopi susu` | Updates the text of task #1 and sends the updated recap. |
-| `<nomor> hapus` | `2 hapus` | Soft-deletes task #2 from the active session and sends the updated recap. |
+| `<nomor...> hapus` | `2 hapus` / `1 2 hapus` | Soft-deletes one or multiple tasks in one transaction and sends the updated recap. |
+| `rapihin` | `rapihin` | Archives completed (`done`) tasks to history and moves remaining `pending` tasks into a new session starting at #1. |
 | `list` | `list` | Displays the user's current active session task recap. |
-| `reset` | `reset` | Archives the user's current non-empty session and starts a fresh empty session. |
-| `jam` | `jam` | Shows the user's current reminder status (`Aktif` / `Mati`) and `HH:MM` schedule (WIB). |
-| `jam on` / `jam off` | `jam on` | Enables or disables automatic reminders for the user. |
-| `jam <HH:MM ...>` | `jam 08:00 13:30 20:00` | Updates the user's personal reminder schedule (24-hour `HH:MM` format, validated). |
+| `reset` | `reset` | Archives the user's entire current non-empty session and starts a fresh empty session. |
+| `ingetin <durasi> <pesan>` | `ingetin 30m angkat jemuran`<br>`ingetin 2j minum obat`<br>`ingetin 1j30m cek oven` | Schedules a one-off reminder after a relative duration (`m` minutes, `j` hours). |
+| `ingetin <HH:MM> <pesan>` | `ingetin 16:30 bayar listrik`<br>`ingetin 16.30 bayar listrik` | Schedules a one-off reminder at a specific WIB time (automatically scheduled for tomorrow if already passed today). |
+| `ingetin` / `ingetin list` | `ingetin list` | Lists the user's active (`pending`) one-off reminders with display numbers and WIB schedules. |
+| `ingetin hapus <nomor...>` | `ingetin hapus 1` / `ingetin hapus 1 2` | Cancels one or multiple active one-off reminders by display number. |
+| `jam` | `jam` | Shows the user's current daily reminder status (`Aktif` / `Mati`) and `HH:MM` schedule (WIB). |
+| `jam on` / `jam off` | `jam on` | Enables or disables recurring daily reminders for the user. |
+| `jam <HH:MM ...>` | `jam 08:00 13:30 20:00` | Updates the user's personal daily reminder schedule (24-hour `HH:MM` format, validated). |
 | `menu` / `help` | `menu` | Displays the complete Indonesian command guide. |
 
 ## Environment Variables
@@ -136,7 +145,7 @@ This project runs out of the box on a Node.js Pterodactyl egg:
 2. **Startup Command:** Set the startup command to `npm start`.
 3. **Port Binding:** The server automatically reads `process.env.SERVER_PORT` injected by Pterodactyl and binds to `0.0.0.0`.
 4. **Environment Configuration:** Upload your `.env` file (or configure variables if your egg maps them into `.env`).
-5. **Persistent Storage:** Ensure the `auth_info/` directory and the SQLite database files (`bot.db`, `bot.db-wal`, `bot.db-shm`) reside in the server's persistent container directory (`/home/container`) so your WhatsApp login session, registered users, and task history survive restarts. You can also download manual backups anytime from the **Unduh Backup** button in the dashboard.
+5. **Persistent Storage:** Ensure the `auth_info/` directory and the SQLite database files (`bot.db`, `bot.db-wal`, `bot.db-shm`) reside in the server's persistent container directory (`/home/container`) so your WhatsApp login session, registered users, one-off reminders, and task history survive restarts. You can also download manual backups anytime from the **Unduh Backup** button in the dashboard.
 
 ## Security Notes
 

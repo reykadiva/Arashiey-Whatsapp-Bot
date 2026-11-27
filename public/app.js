@@ -48,10 +48,12 @@ function toast(message, tone = 'info') {
 }
 
 const dialog = $('#confirm');
-function confirmDialog({ title, body, confirmLabel }) {
+function confirmDialog({ title, body, confirmLabel, tone = 'danger' }) {
   $('#confirm-title').textContent = title;
   $('#confirm-body').textContent = body;
-  $('#confirm-ok').textContent = confirmLabel;
+  const okBtn = $('#confirm-ok');
+  okBtn.textContent = confirmLabel;
+  okBtn.className = tone === 'primary' ? 'btn btn-primary' : 'btn btn-danger';
   return new Promise((resolve) => {
     let answer = false;
     const ok = () => {
@@ -65,14 +67,14 @@ function confirmDialog({ title, body, confirmLabel }) {
     dialog.addEventListener(
       'close',
       () => {
-        $('#confirm-ok').removeEventListener('click', ok);
+        okBtn.removeEventListener('click', ok);
         $('#confirm-cancel').removeEventListener('click', cancel);
         dialog.removeEventListener('click', backdrop);
         resolve(answer);
       },
       { once: true },
     );
-    $('#confirm-ok').addEventListener('click', ok);
+    okBtn.addEventListener('click', ok);
     $('#confirm-cancel').addEventListener('click', cancel);
     dialog.addEventListener('click', backdrop);
     dialog.showModal();
@@ -381,6 +383,7 @@ function renderUsersPanel(force = false) {
         { class: 'users-list' },
         usersList.map((u) => {
           const isCurrent = u.id === selectedUserId;
+          const oneOffPart = u.one_off_count ? ` · ${u.one_off_count} sekali jalan` : '';
           return h(
             'li',
             { class: 'user-row' },
@@ -401,7 +404,7 @@ function renderUsersPanel(force = false) {
               h(
                 'p',
                 { class: 'user-meta' },
-                `+${u.phone} · ${u.pending_count ?? 0} tugas pending · Pengingat: ${
+                `+${u.phone} · ${u.pending_count ?? 0} tugas pending${oneOffPart} · Pengingat: ${
                   u.reminder_enabled ? u.reminder_times.join(', ') : 'Mati'
                 }`,
               ),
@@ -476,7 +479,7 @@ function renderUsersPanel(force = false) {
                     const btn = e.currentTarget;
                     const yes = await confirmDialog({
                       title: `Hapus ${u.name}?`,
-                      body: `Seluruh sesi aktif, daftar tugas, dan riwayat milik +${u.phone} akan dihapus permanen.`,
+                      body: `Seluruh sesi aktif, daftar tugas, pengingat sekali jalan, dan riwayat milik +${u.phone} akan dihapus permanen.`,
                       confirmLabel: 'Hapus pengguna',
                     });
                     if (!yes) return;
@@ -613,6 +616,7 @@ function renderNoUserTasks() {
   lastTaskKey = 'no-user';
   $('#session-title').textContent = 'Belum ada pengguna';
   $('#session-meta').textContent = 'Tambahkan pengguna terlebih dahulu di tab Pengguna.';
+  $('#tidy-session').disabled = true;
   $('#reset-session').disabled = true;
   $('#task-input').disabled = true;
   $('#task-submit-btn').disabled = true;
@@ -649,6 +653,7 @@ function renderTasks(data, force = false) {
   $('#session-meta').textContent = data.tasks.length
     ? `${userLabel} · Dimulai ${fmtDate(data.session.created_at)}. ${done} dari ${data.tasks.length} tugas selesai.`
     : `${userLabel} · Dimulai ${fmtDate(data.session.created_at)}.`;
+  $('#tidy-session').disabled = false;
   $('#reset-session').disabled = data.tasks.length === 0;
 
   const badge = $('#pending-count');
@@ -668,7 +673,7 @@ function renderTasks(data, force = false) {
           h(
             'p',
             { class: 'muted' },
-            'Ketik tugas di kolom atas, atau kirim pesan WhatsApp (termasuk pesan forward) dari nomor pengguna ini ke bot.',
+            'Ketik tugas (satu baris atau beberapa baris sekaligus) di kolom atas, atau kirim pesan WhatsApp ke bot.',
           ),
         ),
       );
@@ -730,6 +735,13 @@ async function removeTask(task, button) {
   });
 }
 
+$('#task-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    $('#task-form').requestSubmit();
+  }
+});
+
 $('#task-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!selectedUserId) return;
@@ -745,19 +757,45 @@ $('#task-form').addEventListener('submit', async (event) => {
   const button = event.submitter || event.currentTarget.querySelector('button[type="submit"]');
   await guarded(button, async () => {
     try {
-      renderTasks(
-        await api(`/api/tasks?userId=${selectedUserId}`, {
-          method: 'POST',
-          body: { text, userId: selectedUserId },
-        }),
-        true,
-      );
+      const result = await api(`/api/tasks?userId=${selectedUserId}`, {
+        method: 'POST',
+        body: { text, userId: selectedUserId },
+      });
+      renderTasks(result, true);
       input.value = '';
       input.focus();
       refreshUsers();
+      if (result.added > 1) toast(`${result.added} tugas ditambahkan.`);
     } catch (err) {
       errorEl.textContent = err.message;
     }
+  });
+});
+
+$('#tidy-session').addEventListener('click', async (event) => {
+  if (!selectedUserId) return;
+  const button = event.currentTarget;
+  const doneCount = taskData ? taskData.tasks.filter((t) => t.status === 'done').length : 0;
+  const pendingCount = taskData ? taskData.tasks.length - doneCount : 0;
+
+  if (doneCount > 0) {
+    const yes = await confirmDialog({
+      title: `Rapihin sesi ${taskData.user?.name || ''}?`,
+      body: `${doneCount} tugas selesai akan diarsipkan ke riwayat, dan ${pendingCount} tugas belum selesai dipindah ke sesi baru mulai dari nomor 1.`,
+      confirmLabel: 'Rapihin sesi',
+      tone: 'primary',
+    });
+    if (!yes) return;
+  }
+
+  await guarded(button, async () => {
+    const result = await api(`/api/session/tidy?userId=${selectedUserId}`, {
+      method: 'POST',
+      body: { userId: selectedUserId },
+    });
+    renderTasks(result, true);
+    refreshUsers();
+    toast(result.message, result.tidied ? 'ok' : 'info');
   });
 });
 
@@ -782,7 +820,7 @@ $('#reset-session').addEventListener('click', async (event) => {
   });
 });
 
-/* Pengingat Per Pengguna */
+/* Pengingat Per Pengguna (Harian & Sekali Jalan) */
 
 let reminder = null;
 
@@ -806,6 +844,68 @@ function lastReminderText() {
   return last.ok
     ? `Terakhir terkirim ${fmtDate(last.at)} (${last.label}).`
     : `Pengiriman terakhir gagal ${fmtDate(last.at)}: ${last.error}`;
+}
+
+function oneOffRow(item) {
+  return h(
+    'li',
+    { class: 'task oneoff-item' },
+    h('span', { class: 'task-n', 'aria-hidden': 'true' }, String(item.n)),
+    h(
+      'div',
+      { class: 'task-main', style: 'flex-direction: column; gap: 0.125rem; padding-top: 0.25rem' },
+      h('span', { class: 'task-text font-semibold' }, item.text),
+      h('span', { class: 'muted small' }, `Jadwal: ${fmtDate(item.remind_at)}`),
+    ),
+    h(
+      'div',
+      { class: 'task-side' },
+      h(
+        'button',
+        {
+          class: 'btn btn-danger',
+          type: 'button',
+          'data-focus': `oneoff-cancel-${item.id}`,
+          'aria-label': `Batalkan pengingat ${item.n}`,
+          onclick: (e) =>
+            guarded(e.currentTarget, async () => {
+              const res = await api(`/api/one-off-reminders/${item.id}?userId=${selectedUserId}`, {
+                method: 'DELETE',
+              });
+              reminder.oneOffReminders = res.reminders;
+              renderOneOffListOnly();
+              refreshUsers();
+              toast(`Pengingat "${item.text}" dibatalkan.`);
+            }),
+        },
+        'Batalkan',
+      ),
+    ),
+  );
+}
+
+function renderOneOffListOnly() {
+  const container = $('#oneoff-list');
+  if (!container || !reminder) return;
+  const items = reminder.oneOffReminders || [];
+  keepFocus(() => {
+    if (items.length === 0) {
+      container.replaceChildren(
+        h(
+          'div',
+          { class: 'state-box' },
+          h('h3', {}, `Belum ada pengingat sekali jalan untuk ${reminder.name}`),
+          h(
+            'p',
+            { class: 'muted' },
+            'Isi waktu (seperti 30m, 1j30m, atau 16:30) di formulir atas, atau ketik perintah ingetin lewat WhatsApp.',
+          ),
+        ),
+      );
+    } else {
+      container.replaceChildren(h('ol', { class: 'tasks' }, items.map(oneOffRow)));
+    }
+  });
 }
 
 function renderReminders() {
@@ -844,14 +944,14 @@ function renderReminders() {
             $('#next-reminder').textContent = nextReminderText();
           },
         }),
-        'Pengingat otomatis: ',
+        'Pengingat harian otomatis: ',
         h('span', { id: 'switch-state' }, draft.enabled ? 'Aktif' : 'Mati'),
       ),
 
       h(
         'fieldset',
         { class: 'mt-6' },
-        h('legend', { class: 'label' }, 'Jam pengingat (WIB)'),
+        h('legend', { class: 'label' }, 'Jam pengingat harian (WIB)'),
         times.map((time, i) =>
           h(
             'div',
@@ -961,7 +1061,109 @@ function renderReminders() {
         { class: 'hint' },
         'Tes dikirim ke JID/nomor pengguna terpilih dan hanya terkirim jika ada tugas pending di sesi aktifnya.',
       ),
+
+      h('hr', { class: 'section-divider' }),
+
+      h(
+        'div',
+        {},
+        h('h3', { class: 'text-xl', style: 'margin-bottom: 0.25rem' }, 'Pengingat sekali jalan (One-off)'),
+        h(
+          'p',
+          { class: 'muted small', style: 'margin-bottom: 1rem' },
+          'Kirim pesan pengingat tunggal pada durasi relatif atau jam spesifik WIB (otomatis besok bila jam sudah lewat hari ini).',
+        ),
+        h(
+          'form',
+          {
+            id: 'oneoff-form',
+            class: 'mb-5',
+            novalidate: true,
+            onsubmit: async (e) => {
+              e.preventDefault();
+              const whenInput = $('#oneoff-when');
+              const textInput = $('#oneoff-text');
+              const errEl = $('#oneoff-error');
+              errEl.textContent = '';
+
+              const when = whenInput.value.trim();
+              const text = textInput.value.trim();
+              if (!when) {
+                errEl.textContent = 'Isi waktu pengingat dulu (misalnya 30m, 1j30m, atau 16:30).';
+                whenInput.focus();
+                return;
+              }
+              if (!text) {
+                errEl.textContent = 'Isi pesan pengingat dulu.';
+                textInput.focus();
+                return;
+              }
+
+              const submitBtn = e.submitter || $('#oneoff-submit');
+              await guarded(submitBtn, async () => {
+                try {
+                  const res = await api(`/api/one-off-reminders?userId=${selectedUserId}`, {
+                    method: 'POST',
+                    body: { userId: selectedUserId, when, text },
+                  });
+                  reminder.oneOffReminders = res.reminders;
+                  whenInput.value = '';
+                  textInput.value = '';
+                  whenInput.focus();
+                  renderOneOffListOnly();
+                  refreshUsers();
+                  toast(`Dijadwalkan untuk ${res.label}.`, 'ok');
+                } catch (err) {
+                  errEl.textContent = err.message;
+                }
+              });
+            },
+          },
+          h(
+            'div',
+            { class: 'oneoff-grid' },
+            h(
+              'div',
+              {},
+              h('label', { class: 'label', for: 'oneoff-when' }, 'Waktu / durasi (WIB)'),
+              h('input', {
+                class: 'field',
+                id: 'oneoff-when',
+                name: 'when',
+                type: 'text',
+                autocomplete: 'off',
+                placeholder: '30m, 1j30m, atau 16:30',
+                required: true,
+              }),
+            ),
+            h(
+              'div',
+              {},
+              h('label', { class: 'label', for: 'oneoff-text' }, 'Pesan pengingat'),
+              h('input', {
+                class: 'field',
+                id: 'oneoff-text',
+                name: 'text',
+                type: 'text',
+                maxlength: '500',
+                autocomplete: 'off',
+                placeholder: 'Misalnya: Angkat jemuran',
+                required: true,
+              }),
+            ),
+            h(
+              'div',
+              { class: 'oneoff-submit' },
+              h('button', { class: 'btn btn-primary', type: 'submit', id: 'oneoff-submit' }, 'Tambah pengingat'),
+            ),
+          ),
+          h('p', { class: 'error-text mt-2', id: 'oneoff-error', role: 'alert' }),
+        ),
+        h('div', { id: 'oneoff-list', 'aria-live': 'polite' }),
+      ),
     );
+
+    renderOneOffListOnly();
   });
 }
 
@@ -986,6 +1188,21 @@ async function loadReminders() {
         h('button', { class: 'btn', type: 'button', style: 'margin-top: 1rem', onclick: loadReminders }, 'Coba lagi'),
       ),
     );
+  }
+}
+
+async function refreshActiveOneOffOnly() {
+  if (!selectedUserId || !reminder || $('#panel-pengingat').hidden) return;
+  try {
+    const data = await api(`/api/one-off-reminders?userId=${selectedUserId}`);
+    const prevKey = JSON.stringify(reminder.oneOffReminders || []);
+    const nextKey = JSON.stringify(data.reminders || []);
+    if (prevKey !== nextKey) {
+      reminder.oneOffReminders = data.reminders;
+      renderOneOffListOnly();
+    }
+  } catch {
+    // Abaikan kegagalan polling latar belakang.
   }
 }
 
@@ -1071,7 +1288,7 @@ async function loadArchive() {
           h(
             'p',
             { class: 'muted' },
-            'Sesi masuk ke sini setelah Anda menekan Reset sesi atau pengguna mengirim perintah reset ke bot.',
+            'Sesi masuk ke sini setelah Anda menekan Rapihin sesi / Reset sesi, atau pengguna mengirim perintah rapihin / reset ke bot.',
           ),
         ),
       );
@@ -1152,6 +1369,7 @@ setInterval(() => {
   if (!$('#panel-pengingat').hidden && reminder) {
     const el = $('#next-reminder');
     if (el) el.textContent = nextReminderText();
+    refreshActiveOneOffOnly();
   }
 }, 3000);
 

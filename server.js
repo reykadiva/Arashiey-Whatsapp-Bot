@@ -6,6 +6,8 @@ import express from 'express';
 import { config, log } from './src/config.js';
 import * as db from './src/db.js';
 import { isAuthed, lockedFor, login, logout as authLogout, sessionCookie } from './src/auth.js';
+import { parseTaskLines } from './src/bot.js';
+import { parseOneOffSchedule } from './src/time.js';
 import * as wa from './src/whatsapp.js';
 import {
   applySchedule,
@@ -16,7 +18,7 @@ import {
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
 const PUBLIC_PATHS = new Set(['/login', '/login.js', '/app.css', '/favicon.ico']);
-const MAX_TASK_TEXT = 1000;
+const MAX_TASK_INPUT = 4000;
 
 const app = express();
 app.disable('x-powered-by');
@@ -177,11 +179,12 @@ app.get('/api/tasks', (req, res) => {
 app.post('/api/tasks', (req, res) => {
   const user = resolveTargetUser(req, res);
   if (!user) return;
-  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-  if (!text) return res.status(400).json({ error: 'Tulis isi tugas dulu.' });
-  if (text.length > MAX_TASK_TEXT) return res.status(400).json({ error: `Maksimal ${MAX_TASK_TEXT} karakter.` });
-  db.addTask(user.id, text, 'dashboard');
-  res.status(201).json(taskState(user));
+  const raw = typeof req.body?.text === 'string' ? req.body.text : '';
+  if (raw.length > MAX_TASK_INPUT) return res.status(400).json({ error: `Maksimal ${MAX_TASK_INPUT} karakter.` });
+  const lines = parseTaskLines(raw);
+  if (lines.length === 0) return res.status(400).json({ error: 'Tulis isi tugas dulu.' });
+  db.addTasksBatch(user.id, lines, 'dashboard');
+  res.status(201).json({ added: lines.length, ...taskState(user) });
 });
 
 app.patch('/api/tasks/:id', (req, res) => {
@@ -200,6 +203,16 @@ app.delete('/api/tasks/:id', (req, res) => {
   const removed = db.softDeleteTask(user.id, Number(req.params.id));
   if (!removed) return res.status(404).json({ error: 'Tugas tidak ditemukan di sesi aktif pengguna ini.' });
   res.json(taskState(user));
+});
+
+app.post('/api/session/tidy', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  const result = db.tidySession(user.id);
+  const message = result.tidied
+    ? `Sesi dirapikan: ${result.doneCount} tugas selesai diarsipkan ke riwayat, ${result.movedCount} tugas belum selesai dipindah ke sesi baru.`
+    : 'Belum ada tugas selesai yang perlu dirapikan.';
+  res.json({ ...result, message, ...taskState(user) });
 });
 
 app.post('/api/session/reset', (req, res) => {
@@ -243,6 +256,54 @@ app.post('/api/reminders/test', async (req, res) => {
   if (!user) return;
   const result = await runUserReminder(user.id, { label: 'tes', force: true });
   res.json({ ...result, ...getUserReminderState(user.id) });
+});
+
+/* API Pengingat Sekali Jalan (One-Off Reminders) */
+
+app.get('/api/one-off-reminders', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  res.json({
+    user: { id: user.id, name: user.name, phone: user.phone },
+    reminders: db.listOneOffReminders(user.id),
+  });
+});
+
+app.post('/api/one-off-reminders', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  try {
+    const whenRaw = typeof req.body?.when === 'string' ? req.body.when.trim() : '';
+    const textRaw = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!whenRaw) return res.status(400).json({ error: 'Isi waktu pengingat dulu (misalnya 30m, 2j, atau 16:30).' });
+    if (!textRaw) return res.status(400).json({ error: 'Isi pesan pengingat dulu.' });
+
+    const parsed = parseOneOffSchedule(whenRaw);
+    const reminder = db.createOneOffReminder(user.id, {
+      text: textRaw,
+      remindAt: parsed.remindAt,
+    });
+    res.status(201).json({
+      reminder,
+      label: parsed.label,
+      reminders: db.listOneOffReminders(user.id),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/one-off-reminders/:id', (req, res) => {
+  const user = resolveTargetUser(req, res);
+  if (!user) return;
+  const cancelled = db.cancelOneOffReminderById(user.id, Number(req.params.id));
+  if (!cancelled) {
+    return res.status(404).json({ error: 'Pengingat sekali jalan tidak ditemukan atau sudah tidak aktif.' });
+  }
+  res.json({
+    cancelled,
+    reminders: db.listOneOffReminders(user.id),
+  });
 });
 
 app.get('/api/backup/download', async (req, res, next) => {

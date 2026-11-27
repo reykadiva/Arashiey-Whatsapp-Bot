@@ -8,12 +8,16 @@ import {
   getUserById,
   getUserByPhone,
   listActiveUsers,
+  listDueOneOffReminders,
+  listOneOffReminders,
+  markOneOffReminderSent,
   normalizePhone,
   recordUserReminderResult,
   updateUserReminders,
 } from './db.js';
-import { pendingReminder } from './bot.js';
+import { formatOneOffDelivery, pendingReminder } from './bot.js';
 import { numberToJid } from './jid.js';
+import { currentJakartaCutoffIso, jakartaParts } from './time.js';
 import { sendDocument, sendToUser } from './whatsapp.js';
 
 let reminderJob = null;
@@ -21,25 +25,12 @@ let backupJob = null;
 let lastTickKey = '';
 let tickRunning = false;
 
-const jakartaTimeFormatter = new Intl.DateTimeFormat('en-GB', {
-  timeZone: config.timezone,
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-});
-
 function currentJakartaSlot(date = new Date()) {
-  const parts = Object.fromEntries(jakartaTimeFormatter.formatToParts(date).map((p) => [p.type, p.value]));
-  const hhmm = `${parts.hour}:${parts.minute}`;
-  const key = `${parts.year}-${parts.month}-${parts.day} ${hhmm}`;
-  const stamp = `${parts.year}${parts.month}${parts.day}-${parts.hour}${parts.minute}`;
-  return { hhmm, key, stamp };
+  const p = jakartaParts(date);
+  return { hhmm: p.hhmm, key: `${p.ymd} ${p.hhmm}`, stamp: p.stamp };
 }
 
-// Jeda acak 3.000 - 8.000 ms antar pengiriman pengguna untuk mencegah deteksi spam WhatsApp.
+// Jeda acak 3.000 - 8.000 ms antar pengiriman pesan untuk mencegah deteksi spam WhatsApp.
 export function randomAntiBanDelayMs() {
   return Math.floor(3000 + Math.random() * 5001);
 }
@@ -58,6 +49,7 @@ export function getUserReminderState(userId) {
     enabled: user.reminder_enabled,
     times: user.reminder_times,
     last: user.reminder_last,
+    oneOffReminders: listOneOffReminders(user.id),
     timezone: config.timezone,
   };
 }
@@ -67,7 +59,7 @@ export function saveUserReminderSettings(userId, { enabled, times }) {
   return getUserReminderState(userId);
 }
 
-export async function runUserReminder(userId, { label, force = false } = {}) {
+export async function runUserReminder(userId, { label, force = false, sendFn = sendToUser } = {}) {
   const user = getUserById(userId);
   if (!user) return { sent: false, reason: 'Pengguna tidak ditemukan.' };
   if (!force && !user.is_active) return { sent: false, reason: 'Akses pengguna sedang nonaktif.' };
@@ -79,7 +71,7 @@ export async function runUserReminder(userId, { label, force = false } = {}) {
   const targetJid = user.chat_jid || numberToJid(user.phone);
   const record = { at: new Date().toISOString(), label, target: targetJid, ok: true, error: null };
   try {
-    await sendToUser(user, text);
+    await sendFn(user, text);
   } catch (err) {
     record.ok = false;
     record.error = err.message;
@@ -91,6 +83,43 @@ export async function runUserReminder(userId, { label, force = false } = {}) {
   }
   log.info({ userId: user.id, phone: user.phone, label }, 'pengingat terkirim');
   return { sent: true };
+}
+
+export async function processDueOneOffReminders({
+  nowDate = new Date(),
+  initialDispatched = 0,
+  sendFn = sendToUser,
+  delayFn = async () => sleep(randomAntiBanDelayMs()),
+} = {}) {
+  const cutoff = currentJakartaCutoffIso(nowDate);
+  const dueItems = listDueOneOffReminders(cutoff);
+  let dispatched = initialDispatched;
+  let sentCount = 0;
+
+  for (const item of dueItems) {
+    const user = getUserById(item.user_id);
+    if (!user || !user.is_active) continue;
+
+    if (dispatched > 0) {
+      await delayFn(item);
+    }
+
+    try {
+      await sendFn(user, formatOneOffDelivery(item));
+      markOneOffReminderSent(item.id);
+      dispatched++;
+      sentCount++;
+      log.info({ reminderId: item.id, userId: user.id, phone: user.phone }, 'pengingat sekali jalan terkirim');
+    } catch (err) {
+      dispatched++;
+      log.warn(
+        { reminderId: item.id, userId: user.id, phone: user.phone, err: err.message },
+        'pengingat sekali jalan gagal terkirim, akan dicoba lagi saat terhubung',
+      );
+    }
+  }
+
+  return { checked: dueItems.length, sent: sentCount, dispatched };
 }
 
 function resolveBackupRecipient() {
@@ -140,7 +169,8 @@ export async function runWeeklyBackup() {
 }
 
 async function tick() {
-  const { hhmm, key } = currentJakartaSlot();
+  const nowDate = new Date();
+  const { hhmm, key } = currentJakartaSlot(nowDate);
   if (key === lastTickKey || tickRunning) return;
   lastTickKey = key;
   tickRunning = true;
@@ -152,7 +182,6 @@ async function tick() {
 
     let sentOrAttempted = 0;
     for (const user of dueUsers) {
-      // Hanya beri jeda jika sudah ada pengiriman sebelumnya pada menit yang sama, dan user ini punya tugas pending.
       if (sentOrAttempted > 0 && pendingReminder(user.id, `${hhmm} WIB`)) {
         const delay = randomAntiBanDelayMs();
         log.info({ nextUserId: user.id, delayMs: delay }, 'jeda anti-ban sebelum pengingat berikutnya');
@@ -167,6 +196,16 @@ async function tick() {
         log.error({ err, userId: user.id }, 'pengingat pengguna gagal dijalankan');
       }
     }
+
+    await processDueOneOffReminders({
+      nowDate,
+      initialDispatched: sentOrAttempted,
+      delayFn: async (item) => {
+        const delay = randomAntiBanDelayMs();
+        log.info({ reminderId: item.id, userId: item.user_id, delayMs: delay }, 'jeda anti-ban sebelum pengingat sekali jalan');
+        await sleep(delay);
+      },
+    });
   } finally {
     tickRunning = false;
   }
@@ -193,5 +232,5 @@ export function applySchedule() {
     { timezone: config.timezone },
   );
 
-  log.info({ timezone: config.timezone }, 'scheduler pengingat multi-pengguna & auto-backup mingguan aktif');
+  log.info({ timezone: config.timezone }, 'scheduler pengingat harian, sekali jalan & auto-backup mingguan aktif');
 }

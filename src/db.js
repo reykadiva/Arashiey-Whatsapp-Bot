@@ -203,6 +203,17 @@ function migrate() {
     SET user_id = (SELECT user_id FROM sessions WHERE sessions.id = tasks.session_id)
     WHERE user_id IS NULL;
     CREATE INDEX IF NOT EXISTS tasks_by_user ON tasks(user_id, session_id);
+
+    CREATE TABLE IF NOT EXISTS one_off_reminders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      text TEXT NOT NULL,
+      remind_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'cancelled')),
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS one_off_by_status_time ON one_off_reminders(status, remind_at);
+    CREATE INDEX IF NOT EXISTS one_off_by_user ON one_off_reminders(user_id, status, remind_at);
   `);
 }
 
@@ -219,9 +230,15 @@ export function listUsers() {
     JOIN sessions s ON s.id = t.session_id
     WHERE s.user_id = ? AND s.status = 'active' AND t.deleted_at IS NULL AND t.status = 'pending'
   `);
+  const oneOffCountStmt = db.prepare(`
+    SELECT COUNT(*) AS c
+    FROM one_off_reminders
+    WHERE user_id = ? AND status = 'pending'
+  `);
   return rows.map((r) => ({
     ...hydrateUser(r),
     pending_count: pendingCountStmt.get(r.id).c,
+    one_off_count: oneOffCountStmt.get(r.id).c,
   }));
 }
 
@@ -338,6 +355,7 @@ export const deleteUser = db.transaction((id) => {
   const userId = Number(id);
   const current = getUserById(userId);
   if (!current) throw new Error('Pengguna tidak ditemukan.');
+  db.prepare(`DELETE FROM one_off_reminders WHERE user_id = ?`).run(userId);
   db.prepare(`DELETE FROM tasks WHERE user_id = ? OR session_id IN (SELECT id FROM sessions WHERE user_id = ?)`).run(
     userId,
     userId,
@@ -386,6 +404,19 @@ export function addTask(userId, text, source = 'whatsapp') {
   );
 }
 
+export const addTasksBatch = db.transaction((userId, texts, source = 'whatsapp') => {
+  const uid = Number(userId);
+  const session = activeSession(uid);
+  const stmt = db.prepare(
+    `INSERT INTO tasks (user_id, session_id, text, source, created_at) VALUES (?, ?, ?, ?, ?)`,
+  );
+  const createdAt = now();
+  for (const text of texts) {
+    stmt.run(uid, session.id, text, source, createdAt);
+  }
+  return texts.length;
+});
+
 export function taskByNumber(userId, n) {
   return listTasks(userId).find((t) => t.n === n) || null;
 }
@@ -414,17 +445,75 @@ export function updateTaskText(userId, id, newText) {
   return { ...task, text: clean };
 }
 
-export async function createBackupSnapshot(destPath) {
-  await db.backup(destPath);
-  return destPath;
-}
-
 export function softDeleteTask(userId, id) {
   const task = taskById(userId, id);
   if (!task) return null;
   db.prepare(`UPDATE tasks SET deleted_at = ? WHERE id = ?`).run(now(), task.id);
   return task;
 }
+
+// Eksekusi perintah borongan (ok/oke, batal, hapus) dalam satu transaksi SQLite berdasarkan nomor tampilan awal.
+export const batchTaskAction = db.transaction((userId, numbers, action) => {
+  const uid = Number(userId);
+  const uniqueNums = [...new Set(numbers.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  const currentTasks = listTasks(uid);
+  const byNumber = new Map(currentTasks.map((t) => [t.n, t]));
+
+  const validNums = [];
+  const invalidNums = [];
+  const targetTasks = [];
+
+  for (const n of uniqueNums) {
+    const found = byNumber.get(n);
+    if (found) {
+      validNums.push(n);
+      targetTasks.push(found);
+    } else {
+      invalidNums.push(n);
+    }
+  }
+
+  if (targetTasks.length > 0) {
+    const ts = now();
+    if (action === 'hapus') {
+      const delStmt = db.prepare(`UPDATE tasks SET deleted_at = ? WHERE id = ?`);
+      for (const t of targetTasks) delStmt.run(ts, t.id);
+    } else {
+      const nextStatus = action === 'batal' ? 'pending' : 'done';
+      const doneAt = nextStatus === 'done' ? ts : null;
+      const statusStmt = db.prepare(`UPDATE tasks SET status = ?, done_at = ? WHERE id = ?`);
+      for (const t of targetTasks) statusStmt.run(nextStatus, doneAt, t.id);
+    }
+  }
+
+  return { valid: validNums, invalid: invalidNums };
+});
+
+// Arsipkan sesi saat ini beserta tugas done, lalu pindahkan semua tugas pending ke sesi baru mulai dari nomor 1.
+export const tidySession = db.transaction((userId) => {
+  const uid = Number(userId);
+  const session = activeSession(uid);
+  const tasks = listTasks(uid, session.id);
+  const doneCount = tasks.filter((t) => t.status === 'done').length;
+  const pendingCount = tasks.length - doneCount;
+
+  if (doneCount === 0) {
+    return { tidied: false, doneCount: 0, movedCount: pendingCount };
+  }
+
+  const ts = now();
+  db.prepare(`UPDATE sessions SET status = 'archived', archived_at = ? WHERE id = ?`).run(ts, session.id);
+  const info = db
+    .prepare(`INSERT INTO sessions (user_id, status, created_at) VALUES (?, 'active', ?)`)
+    .run(uid, ts);
+  const newSessionId = Number(info.lastInsertRowid);
+
+  db.prepare(
+    `UPDATE tasks SET session_id = ? WHERE session_id = ? AND status = 'pending' AND deleted_at IS NULL`,
+  ).run(newSessionId, session.id);
+
+  return { tidied: true, doneCount, movedCount: pendingCount };
+});
 
 // Sesi kosong tidak diarsipkan: tidak ada riwayat yang berguna untuk disimpan.
 export const resetSession = db.transaction((userId) => {
@@ -460,6 +549,93 @@ export function archivedSessions(userId, limit = 50) {
       deleted: deletedCount.get(s.id).c,
     };
   });
+}
+
+/* Pengingat Sekali Jalan (One-Off Reminders) */
+
+export function listOneOffReminders(userId) {
+  const rows = db
+    .prepare(
+      `SELECT id, user_id, text, remind_at, status, created_at
+       FROM one_off_reminders
+       WHERE user_id = ? AND status = 'pending'
+       ORDER BY remind_at ASC, id ASC`,
+    )
+    .all(Number(userId));
+  return numbered(rows);
+}
+
+export function createOneOffReminder(userId, { text, remindAt }) {
+  const uid = Number(userId);
+  const cleanText = typeof text === 'string' ? text.trim() : '';
+  if (!cleanText) throw new Error('Isi pesan pengingat wajib diisi.');
+  if (cleanText.length > 500) throw new Error('Pesan pengingat maksimal 500 karakter.');
+
+  const info = db
+    .prepare(
+      `INSERT INTO one_off_reminders (user_id, text, remind_at, status, created_at)
+       VALUES (?, ?, ?, 'pending', ?)`,
+    )
+    .run(uid, cleanText, remindAt, now());
+
+  return db
+    .prepare(`SELECT id, user_id, text, remind_at, status, created_at FROM one_off_reminders WHERE id = ?`)
+    .get(info.lastInsertRowid);
+}
+
+export function cancelOneOffReminderById(userId, id) {
+  const uid = Number(userId);
+  const rid = Number(id);
+  const row = db
+    .prepare(`SELECT id, user_id, text, remind_at, status FROM one_off_reminders WHERE id = ? AND user_id = ? AND status = 'pending'`)
+    .get(rid, uid);
+  if (!row) return null;
+  db.prepare(`UPDATE one_off_reminders SET status = 'cancelled' WHERE id = ?`).run(rid);
+  return row;
+}
+
+export const cancelOneOffRemindersByNumbers = db.transaction((userId, numbers) => {
+  const uid = Number(userId);
+  const uniqueNums = [...new Set(numbers.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  const active = listOneOffReminders(uid);
+  const byNumber = new Map(active.map((r) => [r.n, r]));
+
+  const valid = [];
+  const invalid = [];
+  const stmt = db.prepare(`UPDATE one_off_reminders SET status = 'cancelled' WHERE id = ?`);
+
+  for (const n of uniqueNums) {
+    const item = byNumber.get(n);
+    if (item) {
+      stmt.run(item.id);
+      valid.push(n);
+    } else {
+      invalid.push(n);
+    }
+  }
+
+  return { valid, invalid };
+});
+
+export function listDueOneOffReminders(cutoffJakartaIso) {
+  return db
+    .prepare(
+      `SELECT r.id, r.user_id, r.text, r.remind_at, r.status, r.created_at
+       FROM one_off_reminders r
+       JOIN users u ON u.id = r.user_id
+       WHERE r.status = 'pending' AND u.is_active = 1 AND r.remind_at <= ?
+       ORDER BY r.remind_at ASC, r.id ASC`,
+    )
+    .all(cutoffJakartaIso);
+}
+
+export function markOneOffReminderSent(id) {
+  db.prepare(`UPDATE one_off_reminders SET status = 'sent' WHERE id = ? AND status = 'pending'`).run(Number(id));
+}
+
+export async function createBackupSnapshot(destPath) {
+  await db.backup(destPath);
+  return destPath;
 }
 
 export function getSetting(key, fallback = null) {
