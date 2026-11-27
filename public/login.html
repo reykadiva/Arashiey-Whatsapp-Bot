@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Masuk · Arashiey Bot</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600..800&family=Hanken+Grotesk:wght@400..700&display=swap"
+      media="print"
+      onload="this.media = 'all'"
+    />
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <main class="login" id="main">
+      <div class="login-brand">
+        <h1>Arashiey <span>Bot</span></h1>
+        <p class="muted" style="margin-top: 1rem; max-width: 26rem">
+          Dashboard untuk daftar tugas, jadwal pengingat, dan koneksi WhatsApp.
+        </p>
+      </div>
+
+      <form class="login-form" id="login-form" novalidate>
+        <h2 style="font-size: 1.25rem; margin-bottom: 1rem">Masuk ke dashboard</h2>
+        <label class="label" for="password">Password dashboard</label>
+        <input
+          class="field"
+          id="password"
+          name="password"
+          type="password"
+          autocomplete="current-password"
+          required
+          aria-describedby="login-error"
+        />
+        <p class="error-text" id="login-error" role="alert" style="min-height: 1.5rem; margin-top: 0.5rem"></p>
+        <button class="btn btn-primary" type="submit" id="login-btn" style="width: 100%; margin-top: 0.5rem">
+          Masuk ke dashboard
+        </button>
+      </form>
+    </main>
+    <script src="/login.js" defer></script>
+  </body>
+</html>

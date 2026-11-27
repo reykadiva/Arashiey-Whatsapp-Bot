@@ -1,0 +1,180 @@
+import fs from 'node:fs/promises';
+import makeWASocket, {
+  Browsers,
+  DisconnectReason,
+  normalizeMessageContent,
+  useMultiFileAuthState,
+} from '@whiskeysockets/baileys';
+import QRCode from 'qrcode';
+import { config, log } from './config.js';
+import { handleText } from './bot.js';
+import { isAllowed, numberToJid, senderCandidates } from './jid.js';
+
+export const status = { state: 'starting', qr: null, me: null, updatedAt: Date.now() };
+
+let sock = null;
+let generation = 0;
+let retries = 0;
+let retryTimer = null;
+const seenIds = new Set();
+
+function setStatus(state, patch = {}) {
+  Object.assign(status, { state, updatedAt: Date.now() }, patch);
+}
+
+async function wipeAuth() {
+  await fs.rm(config.authDir, { recursive: true, force: true });
+}
+
+function dropSocket() {
+  clearTimeout(retryTimer);
+  generation++;
+  const old = sock;
+  sock = null;
+  try {
+    old?.end(undefined);
+  } catch {
+    // Socket sudah tertutup.
+  }
+}
+
+function extractText(message) {
+  const c = normalizeMessageContent(message);
+  return (
+    c?.conversation ||
+    c?.extendedTextMessage?.text ||
+    c?.imageMessage?.caption ||
+    c?.videoMessage?.caption ||
+    c?.documentMessage?.caption ||
+    ''
+  );
+}
+
+async function resolveAllowed(s, candidates) {
+  if (isAllowed(candidates)) return true;
+  // Pesan hanya membawa LID: cari nomor telepon dari pemetaan LID bawaan Baileys.
+  for (const c of candidates.filter((x) => x.server === 'lid')) {
+    try {
+      const pn = await s.signalRepository?.lidMapping?.getPNForLID?.(`${c.user}@lid`);
+      if (pn && isAllowed([{ user: pn.split('@')[0].split(':')[0] }])) return true;
+    } catch (err) {
+      log.debug({ err }, 'lookup LID gagal');
+    }
+  }
+  return false;
+}
+
+async function onMessage(s, m) {
+  const { key } = m;
+  if (!key?.remoteJid || key.fromMe || key.remoteJid === 'status@broadcast') return;
+  if (key.id) {
+    if (seenIds.has(key.id)) return;
+    seenIds.add(key.id);
+    if (seenIds.size > 500) seenIds.delete(seenIds.values().next().value);
+  }
+
+  const text = extractText(m.message);
+  if (!text.trim()) return;
+
+  const candidates = senderCandidates(key);
+  if (!(await resolveAllowed(s, candidates))) {
+    log.info({ sender: candidates.map((c) => `${c.user}@${c.server}`) }, 'pesan ditolak: pengirim tidak ada di whitelist');
+    return;
+  }
+
+  const reply = handleText(text);
+  if (reply) await s.sendMessage(key.remoteJid, { text: reply });
+}
+
+async function connect() {
+  clearTimeout(retryTimer);
+  const id = ++generation;
+  const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
+  if (id !== generation) return;
+
+  const s = makeWASocket({
+    auth: state,
+    logger: log.child({ mod: 'baileys' }, { level: 'warn' }),
+    browser: Browsers.ubuntu('Arashiey Bot'),
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
+  });
+  sock = s;
+
+  s.ev.on('creds.update', saveCreds);
+
+  s.ev.on('connection.update', async (update) => {
+    if (id !== generation) return;
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr) {
+      try {
+        const dataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
+        setStatus('qr', { qr: dataUrl });
+        console.log(await QRCode.toString(qr, { type: 'terminal', small: true }));
+        log.info('QR baru siap, scan dari dashboard atau terminal');
+      } catch (err) {
+        log.error({ err }, 'gagal membuat QR');
+      }
+    }
+
+    if (connection === 'connecting' && status.state !== 'qr') setStatus('connecting');
+
+    if (connection === 'open') {
+      retries = 0;
+      setStatus('open', { qr: null, me: s.user?.id ? s.user.id.split(':')[0].split('@')[0] : null });
+      log.info({ me: status.me }, 'WhatsApp terhubung');
+    }
+
+    if (connection === 'close') {
+      const code = lastDisconnect?.error?.output?.statusCode;
+      sock = null;
+      if (code === DisconnectReason.loggedOut) {
+        await wipeAuth();
+        setStatus('logged_out', { qr: null, me: null });
+        log.warn('sesi WhatsApp keluar (logged out), tidak menyambung otomatis');
+        return;
+      }
+      retries++;
+      const delay = code === DisconnectReason.restartRequired ? 0 : Math.min(30_000, 2000 * retries);
+      setStatus('reconnecting', { qr: null });
+      log.warn({ code, delay }, 'koneksi putus, menyambung ulang');
+      retryTimer = setTimeout(() => connect().catch((err) => log.error({ err }, 'reconnect gagal')), delay);
+    }
+  });
+
+  s.ev.on('messages.upsert', ({ messages, type }) => {
+    if (type !== 'notify') return;
+    for (const m of messages) onMessage(s, m).catch((err) => log.error({ err }, 'gagal memproses pesan'));
+  });
+}
+
+export function start() {
+  return connect();
+}
+
+export async function reconnect() {
+  dropSocket();
+  retries = 0;
+  setStatus('starting', { qr: null });
+  await connect();
+}
+
+export async function logout() {
+  const s = sock;
+  try {
+    await s?.logout();
+  } catch {
+    // Jika sudah terputus, hapus sesi lokal saja.
+  }
+  dropSocket();
+  await wipeAuth();
+  setStatus('logged_out', { qr: null, me: null });
+}
+
+export async function sendText(jid, text) {
+  if (!sock || status.state !== 'open') throw new Error('WhatsApp belum terhubung');
+  await sock.sendMessage(jid, { text });
+}
+
+export const sendToNumber = (num, text) => sendText(numberToJid(num), text);

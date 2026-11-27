@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Tugas dan pengingat · Arashiey Bot</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600..800&family=Hanken+Grotesk:wght@400..700&display=swap"
+      media="print"
+      onload="this.media = 'all'"
+    />
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Lewati ke konten</a>
+
+    <header class="topbar">
+      <h1 class="wordmark">Arashiey <span>Bot</span></h1>
+      <button class="btn btn-quiet" type="button" id="logout-dashboard">Keluar</button>
+    </header>
+
+    <div class="shell" id="main" tabindex="-1">
+      <aside class="rail" aria-labelledby="wa-title">
+        <section class="panel">
+          <div class="panel-head">
+            <h2 id="wa-title" class="text-lg">WhatsApp</h2>
+          </div>
+          <div class="panel-body" id="wa-body" aria-live="polite">
+            <p class="muted">Memuat status koneksi...</p>
+          </div>
+        </section>
+      </aside>
+
+      <main>
+        <div class="tabs" role="tablist" aria-label="Bagian dashboard">
+          <button class="tab" role="tab" id="tab-tugas" aria-controls="panel-tugas" aria-selected="true" type="button">
+            Tugas aktif<span class="count" id="pending-count" hidden></span>
+          </button>
+          <button
+            class="tab"
+            role="tab"
+            id="tab-pengingat"
+            aria-controls="panel-pengingat"
+            aria-selected="false"
+            tabindex="-1"
+            type="button"
+          >
+            Pengingat
+          </button>
+          <button
+            class="tab"
+            role="tab"
+            id="tab-riwayat"
+            aria-controls="panel-riwayat"
+            aria-selected="false"
+            tabindex="-1"
+            type="button"
+          >
+            Riwayat
+          </button>
+        </div>
+
+        <section class="panel" role="tabpanel" id="panel-tugas" aria-labelledby="tab-tugas">
+          <div class="panel-head">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 class="text-2xl" id="session-title">Sesi aktif</h2>
+                <p class="muted small" id="session-meta">Memuat sesi...</p>
+              </div>
+              <button class="btn btn-danger" type="button" id="reset-session" disabled>Reset sesi</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <form id="task-form" class="mb-6" novalidate>
+              <label class="label" for="task-input">Tugas baru</label>
+              <div class="flex flex-col gap-2 sm:flex-row">
+                <input
+                  class="field"
+                  id="task-input"
+                  name="text"
+                  type="text"
+                  maxlength="1000"
+                  autocomplete="off"
+                  placeholder="Tulis tugas, lalu tekan Enter"
+                  aria-describedby="task-form-error"
+                />
+                <button class="btn btn-primary sm:shrink-0" type="submit">Tambah tugas</button>
+              </div>
+              <p class="error-text mt-2" id="task-form-error" role="alert"></p>
+            </form>
+
+            <div id="task-list" aria-live="polite" aria-busy="true">
+              <p class="muted">Memuat tugas...</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel" role="tabpanel" id="panel-pengingat" aria-labelledby="tab-pengingat" hidden>
+          <div class="panel-head">
+            <h2 class="text-2xl">Jadwal pengingat</h2>
+            <p class="muted small">
+              Bot mengirim daftar tugas yang belum selesai ke nomor tujuan. Zona waktu Asia/Jakarta (WIB).
+            </p>
+          </div>
+          <div class="panel-body" id="reminder-body" aria-busy="true">
+            <p class="muted">Memuat jadwal...</p>
+          </div>
+        </section>
+
+        <section class="panel" role="tabpanel" id="panel-riwayat" aria-labelledby="tab-riwayat" hidden>
+          <div class="panel-head">
+            <h2 class="text-2xl">Riwayat sesi</h2>
+            <p class="muted small">Sesi yang diarsipkan lewat reset, dari yang terbaru. Maksimal 50 sesi terakhir.</p>
+          </div>
+          <div class="panel-body" id="archive-body" aria-busy="true">
+            <p class="muted">Memuat riwayat...</p>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="confirm" aria-labelledby="confirm-title" closedby="any">
+      <h2 id="confirm-title"></h2>
+      <p class="muted" id="confirm-body"></p>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="confirm-cancel">Batal</button>
+        <button class="btn btn-danger" type="button" id="confirm-ok"></button>
+      </div>
+    </dialog>
+
+    <div id="toasts" role="status" aria-live="polite"></div>
+
+    <script src="/app.js" type="module"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+  </body>
+</html>
