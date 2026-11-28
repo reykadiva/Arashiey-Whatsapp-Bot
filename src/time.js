@@ -166,3 +166,102 @@ export function parseOneOffSchedule(rawSpec, nowDate = new Date()) {
     'Format waktu tidak dikenali. Gunakan durasi seperti 30m, 2j, 1j30m, atau jam WIB seperti 16:30 / 16.30.',
   );
 }
+
+/* Langganan */
+
+export const DAY_MS = 24 * 60 * 60 * 1000;
+export const MONTH_DAYS = 30;
+export const RENEWAL_NOTICE_MS = 48 * 60 * 60 * 1000;
+
+// Format waktu langganan: presisi detik dengan offset tetap +07:00, sehingga urutan teks sama dengan urutan waktu.
+export function toJakartaIso(date = new Date()) {
+  const p = jakartaParts(date);
+  return `${p.ymd}T${pad2(p.hour)}:${pad2(p.minute)}:${pad2(p.second)}+07:00`;
+}
+
+// Menerima "YYYY-MM-DD HH:MM" atau "YYYY-MM-DDTHH:MM" (nilai input datetime-local) sebagai waktu WIB.
+export function parseCustomExpiry(rawSpec, nowDate = new Date()) {
+  const invalid = 'Tanggal berakhir tidak valid. Gunakan tanggal dan jam WIB, misalnya 2026-12-31 23:59.';
+  const m = String(rawSpec || '')
+    .trim()
+    .match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) throw new Error(invalid);
+  const [year, month, day, hour, minute] = m.slice(1, 6).map(Number);
+  const second = Number(m[6] || 0);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    throw new Error(invalid);
+  }
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second) - JAKARTA_OFFSET_MS);
+  const p = jakartaParts(date);
+  // Tanggal yang tidak ada di kalender (31 Februari) bergeser ke bulan lain, jadi ditolak di sini.
+  if (p.year !== year || p.month !== month || p.day !== day || p.hour !== hour || p.minute !== minute) {
+    throw new Error(invalid);
+  }
+  if (date.getTime() <= nowDate.getTime()) throw new Error('Waktu berakhir harus berada di masa depan.');
+  return { date, iso: toJakartaIso(date) };
+}
+
+export function formatRemaining(ms) {
+  const totalMinutes = Math.floor(Math.max(0, ms) / 60_000);
+  if (totalMinutes < 1) return 'kurang dari 1 menit';
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  const parts = [];
+  if (days) parts.push(`${days} hari`);
+  if (hours) parts.push(`${hours} jam`);
+  if (minutes) parts.push(`${minutes} menit`);
+  return parts.join(' ');
+}
+
+export function formatJakartaDateTime(isoOrDate) {
+  const target = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
+  return `${humanDayDateFmt.format(target)} pukul ${jakartaParts(target).hhmm} WIB`;
+}
+
+const STATUS_LABELS = {
+  permanent: 'Permanen',
+  active: 'Aktif',
+  trial: 'Trial',
+  h2: 'H-2',
+  off: 'Off',
+  expired: 'Expired',
+};
+
+// Status murni dari waktu dan flag is_active. Paket tanpa expires_at diperlakukan permanen agar tidak terkunci.
+export function describeSubscription(user, nowDate = new Date()) {
+  const type = user.subscription_type || 'permanent';
+  const expiresAt = user.expires_at || null;
+  const permanent = type === 'permanent' || !expiresAt;
+  const info = {
+    type,
+    permanent,
+    months: user.subscription_months ?? null,
+    days: user.subscription_days ?? null,
+    subscribed_at: user.subscribed_at || null,
+    expires_at: permanent ? null : expiresAt,
+    renewal_notified_at: user.renewal_notified_at || null,
+    expired_notified_at: user.expired_notified_at || null,
+    expired: false,
+    remaining_ms: null,
+  };
+
+  let status;
+  if (permanent) {
+    status = user.is_active ? 'permanent' : 'off';
+  } else {
+    const remaining = Date.parse(expiresAt) - nowDate.getTime();
+    info.remaining_ms = remaining;
+    // Tanggal rusak (NaN) dianggap habis supaya fail-closed.
+    info.expired = !(remaining > 0);
+    if (info.expired) status = 'expired';
+    else if (!user.is_active) status = 'off';
+    else if (remaining <= RENEWAL_NOTICE_MS) status = 'h2';
+    else status = type === 'custom' ? 'trial' : 'active';
+  }
+  return { ...info, status, label: STATUS_LABELS[status] };
+}
+
+export function serviceAvailable(user, nowDate = new Date()) {
+  return Boolean(user.is_active) && !describeSubscription(user, nowDate).expired;
+}

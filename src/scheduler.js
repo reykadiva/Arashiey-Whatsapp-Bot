@@ -5,19 +5,29 @@ import cron from 'node-cron';
 import { config, log } from './config.js';
 import {
   createBackupSnapshot,
+  deactivateExpiredUser,
   getUserById,
   getUserByPhone,
   listActiveUsers,
   listDueOneOffReminders,
   listOneOffReminders,
+  listSubscriptionUsers,
+  markExpiredNotified,
   markOneOffReminderSent,
+  markRenewalNotified,
   normalizePhone,
   recordUserReminderResult,
   updateUserReminders,
 } from './db.js';
-import { formatOneOffDelivery, pendingReminder } from './bot.js';
+import { buildExpiredNotice, buildRenewalNotice, formatOneOffDelivery, pendingReminder } from './bot.js';
 import { numberToJid } from './jid.js';
-import { currentJakartaCutoffIso, jakartaParts } from './time.js';
+import {
+  RENEWAL_NOTICE_MS,
+  currentJakartaCutoffIso,
+  describeSubscription,
+  jakartaParts,
+  toJakartaIso,
+} from './time.js';
 import { sendDocument, sendToUser } from './whatsapp.js';
 
 let reminderJob = null;
@@ -36,6 +46,12 @@ export function randomAntiBanDelayMs() {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function antiBanDelay(context = {}) {
+  const delayMs = randomAntiBanDelayMs();
+  log.info({ ...context, delayMs }, 'jeda anti-ban sebelum pengiriman berikutnya');
+  await sleep(delayMs);
+}
 
 export function getUserReminderState(userId) {
   const user = getUserById(userId);
@@ -59,10 +75,13 @@ export function saveUserReminderSettings(userId, { enabled, times }) {
   return getUserReminderState(userId);
 }
 
-export async function runUserReminder(userId, { label, force = false, sendFn = sendToUser } = {}) {
+export async function runUserReminder(userId, { label, force = false, sendFn = sendToUser, nowDate = new Date() } = {}) {
   const user = getUserById(userId);
   if (!user) return { sent: false, reason: 'Pengguna tidak ditemukan.' };
   if (!force && !user.is_active) return { sent: false, reason: 'Akses pengguna sedang nonaktif.' };
+  if (!force && describeSubscription(user, nowDate).expired) {
+    return { sent: false, reason: 'Masa aktif langganan pengguna telah habis.' };
+  }
   if (!force && !user.reminder_enabled) return { sent: false, reason: 'Pengingat pengguna dimatikan.' };
 
   const text = pendingReminder(user.id, label);
@@ -85,6 +104,82 @@ export async function runUserReminder(userId, { label, force = false, sendFn = s
   return { sent: true };
 }
 
+// Kirim pesan uji notifikasi masa aktif. Tidak menulis apa pun ke database, jadi langganan asli tetap utuh.
+export async function sendSubscriptionTestNotice(userId, kind, { nowDate = new Date(), sendFn = sendToUser } = {}) {
+  const user = getUserById(userId);
+  if (!user) return { sent: false, reason: 'Pengguna tidak ditemukan.' };
+  if (kind !== 'h2' && kind !== 'off') return { sent: false, reason: 'Jenis notifikasi uji tidak dikenal.' };
+
+  // Pengguna permanen tidak punya tanggal berakhir, jadi pesan uji memakai contoh 48 jam dari sekarang.
+  const sample = describeSubscription(user, nowDate).permanent
+    ? { ...user, subscription_type: 'custom', expires_at: toJakartaIso(new Date(nowDate.getTime() + RENEWAL_NOTICE_MS)) }
+    : user;
+  const text =
+    kind === 'h2'
+      ? buildRenewalNotice(sample, nowDate, { test: true })
+      : buildExpiredNotice(sample, { test: true });
+
+  try {
+    await sendFn(user, text);
+    return { sent: true };
+  } catch (err) {
+    log.warn({ userId: user.id, kind, err: err.message }, 'notifikasi uji gagal terkirim');
+    return { sent: false, reason: err.message };
+  }
+}
+
+// Dua pengecekan realtime untuk pengguna non-permanen: auto-off saat lewat expires_at, dan notifikasi H-2.
+export async function processSubscriptionNotices({
+  nowDate = new Date(),
+  initialDispatched = 0,
+  sendFn = sendToUser,
+  delayFn = antiBanDelay,
+} = {}) {
+  let dispatched = initialDispatched;
+  const result = { deactivated: 0, expiredNotified: 0, renewalNotified: 0, dispatched };
+  const candidates = listSubscriptionUsers();
+
+  for (const user of candidates) {
+    const info = describeSubscription(user, nowDate);
+    if (!info.expired) continue;
+
+    if (user.is_active && deactivateExpiredUser(user.id)) {
+      result.deactivated++;
+      log.info({ userId: user.id, phone: user.phone, expiresAt: user.expires_at }, 'langganan berakhir, layanan dinonaktifkan');
+    }
+    if (user.expired_notified_at) continue;
+
+    if (dispatched > 0) await delayFn({ userId: user.id, kind: 'expired' });
+    try {
+      await sendFn(user, buildExpiredNotice(user));
+      markExpiredNotified(user.id, nowDate);
+      dispatched++;
+      result.expiredNotified++;
+    } catch (err) {
+      log.warn({ userId: user.id, err: err.message }, 'notifikasi layanan dinonaktifkan gagal, dicoba lagi menit berikutnya');
+    }
+  }
+
+  for (const user of candidates) {
+    const info = describeSubscription(user, nowDate);
+    if (info.expired || !user.is_active || user.renewal_notified_at) continue;
+    if (info.remaining_ms > RENEWAL_NOTICE_MS) continue;
+
+    if (dispatched > 0) await delayFn({ userId: user.id, kind: 'renewal' });
+    try {
+      await sendFn(user, buildRenewalNotice(user, nowDate));
+      markRenewalNotified(user.id, nowDate);
+      dispatched++;
+      result.renewalNotified++;
+    } catch (err) {
+      log.warn({ userId: user.id, err: err.message }, 'notifikasi perpanjangan gagal, dicoba lagi menit berikutnya');
+    }
+  }
+
+  result.dispatched = dispatched;
+  return result;
+}
+
 export async function processDueOneOffReminders({
   nowDate = new Date(),
   initialDispatched = 0,
@@ -98,7 +193,7 @@ export async function processDueOneOffReminders({
 
   for (const item of dueItems) {
     const user = getUserById(item.user_id);
-    if (!user || !user.is_active) continue;
+    if (!user || !user.is_active || describeSubscription(user, nowDate).expired) continue;
 
     if (dispatched > 0) {
       await delayFn(item);
@@ -168,44 +263,44 @@ export async function runWeeklyBackup() {
   }
 }
 
+// Satu putaran menit WIB. Langganan diproses lebih dulu agar pengguna yang baru habis tidak ikut menerima pengingat.
+export async function processTick({ nowDate = new Date(), sendFn = sendToUser, delayFn = antiBanDelay } = {}) {
+  const { hhmm } = currentJakartaSlot(nowDate);
+  const subscription = await processSubscriptionNotices({ nowDate, sendFn, delayFn });
+  let dispatched = subscription.dispatched;
+
+  const dueUsers = listActiveUsers().filter(
+    (user) =>
+      user.reminder_enabled &&
+      user.reminder_times.includes(hhmm) &&
+      !describeSubscription(user, nowDate).expired,
+  );
+
+  for (const user of dueUsers) {
+    if (dispatched > 0 && pendingReminder(user.id, `${hhmm} WIB`)) {
+      await delayFn({ userId: user.id, kind: 'daily' });
+    }
+    try {
+      const result = await runUserReminder(user.id, { label: `${hhmm} WIB`, sendFn, nowDate });
+      if (result.sent) dispatched++;
+    } catch (err) {
+      log.error({ err, userId: user.id }, 'pengingat pengguna gagal dijalankan');
+    }
+  }
+
+  const oneOff = await processDueOneOffReminders({ nowDate, initialDispatched: dispatched, sendFn, delayFn });
+  return { subscription, oneOff };
+}
+
 async function tick() {
   const nowDate = new Date();
-  const { hhmm, key } = currentJakartaSlot(nowDate);
+  const { key } = currentJakartaSlot(nowDate);
   if (key === lastTickKey || tickRunning) return;
   lastTickKey = key;
   tickRunning = true;
 
   try {
-    const dueUsers = listActiveUsers().filter(
-      (user) => user.reminder_enabled && user.reminder_times.includes(hhmm),
-    );
-
-    let sentOrAttempted = 0;
-    for (const user of dueUsers) {
-      if (sentOrAttempted > 0 && pendingReminder(user.id, `${hhmm} WIB`)) {
-        const delay = randomAntiBanDelayMs();
-        log.info({ nextUserId: user.id, delayMs: delay }, 'jeda anti-ban sebelum pengingat berikutnya');
-        await sleep(delay);
-      }
-      try {
-        const result = await runUserReminder(user.id, { label: `${hhmm} WIB` });
-        if (result.sent || result.reason === 'WhatsApp belum terhubung') {
-          sentOrAttempted++;
-        }
-      } catch (err) {
-        log.error({ err, userId: user.id }, 'pengingat pengguna gagal dijalankan');
-      }
-    }
-
-    await processDueOneOffReminders({
-      nowDate,
-      initialDispatched: sentOrAttempted,
-      delayFn: async (item) => {
-        const delay = randomAntiBanDelayMs();
-        log.info({ reminderId: item.id, userId: item.user_id, delayMs: delay }, 'jeda anti-ban sebelum pengingat sekali jalan');
-        await sleep(delay);
-      },
-    });
+    await processTick({ nowDate });
   } finally {
     tickRunning = false;
   }
@@ -232,5 +327,8 @@ export function applySchedule() {
     { timezone: config.timezone },
   );
 
-  log.info({ timezone: config.timezone }, 'scheduler pengingat harian, sekali jalan & auto-backup mingguan aktif');
+  log.info(
+    { timezone: config.timezone },
+    'scheduler aktif: pengingat harian, sekali jalan, masa aktif langganan, dan auto-backup mingguan',
+  );
 }

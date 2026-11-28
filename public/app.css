@@ -67,8 +67,10 @@ summary,
 select,
 label[for],
 label:has(input[type='checkbox']),
+label:has(input[type='radio']),
 [role='tab'],
 input[type='checkbox']:not(:disabled),
+input[type='radio']:not(:disabled),
 input[type='time']::-webkit-calendar-picker-indicator {
   cursor: pointer;
 }
@@ -583,7 +585,7 @@ textarea.task-textarea {
 }
 @media (min-width: 640px) {
   .user-add-grid {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     align-items: end;
   }
   .user-add-submit .btn {
@@ -599,17 +601,30 @@ textarea.task-textarea {
 }
 
 .user-row {
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 0.75rem;
   padding: 1rem 0;
   border-bottom: 1px solid var(--line);
 }
 @media (min-width: 640px) {
   .user-row {
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    column-gap: 1.25rem;
+  }
+  .user-row > .user-info {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .user-row > .user-actions {
+    grid-column: 2;
+    grid-row: 1;
+    justify-content: flex-end;
+    max-width: 22rem;
+  }
+  .user-row > .user-sub {
+    grid-column: 1 / -1;
+    grid-row: 2;
   }
 }
 
@@ -643,6 +658,135 @@ textarea.task-textarea {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
+}
+
+/* Langganan: warna status selalu disertai teks label, tidak mengandalkan warna saja. */
+.tag-sub-permanent {
+  color: var(--fg);
+}
+.tag-sub-active {
+  color: var(--ok);
+}
+.tag-sub-trial {
+  color: var(--accent);
+}
+.tag-sub-h2 {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.tag-sub-off {
+  color: var(--mute);
+}
+.tag-sub-expired {
+  color: var(--bad);
+}
+
+.user-sub {
+  display: grid;
+  gap: 0.875rem;
+  background: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  padding: 0.875rem 1rem;
+}
+.sub-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
+  gap: 0.75rem 1.25rem;
+  margin: 0;
+}
+.sub-grid dt {
+  color: var(--mute);
+  font-size: 0.8125rem;
+}
+.sub-grid dd {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.sub-countdown {
+  font-family: var(--display);
+  font-size: 1.125rem;
+  font-weight: 700;
+}
+.sub-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+/* Pemilih paket di form tambah dan edit pengguna */
+.plan-picker {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.plan-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+.plan-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.875rem;
+  background: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  font-weight: 600;
+  font-size: 0.9375rem;
+}
+.plan-option:hover {
+  border-color: var(--fg);
+}
+.plan-option:has(input:checked) {
+  background: var(--raised);
+  border-color: var(--accent);
+}
+.plan-option:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.plan-option input {
+  width: 1.125rem;
+  height: 1.125rem;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.plan-panel {
+  display: grid;
+  gap: 0.75rem;
+}
+.plan-panel[hidden] {
+  display: none;
+}
+.quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.plan-fields {
+  display: grid;
+  gap: 0.75rem;
+}
+@media (min-width: 520px) {
+  .plan-fields {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  }
+}
+input[type='datetime-local'] {
+  color-scheme: dark;
+}
+#edit-user-dialog {
+  width: min(94vw, 34rem);
+  max-height: 90dvh;
+  overflow-y: auto;
 }
 
 /* Pengingat */

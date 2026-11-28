@@ -14,6 +14,7 @@ import {
   getUserReminderState,
   runUserReminder,
   saveUserReminderSettings,
+  sendSubscriptionTestNotice,
 } from './src/scheduler.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
@@ -101,8 +102,36 @@ app.post('/api/wa/reconnect', async (req, res) => {
 
 /* API Manajemen Pengguna */
 
+// server_now membuat klien menghitung mundur sisa langganan dengan jam server, bukan jam perangkat.
+function usersPayload(extra = {}, userId = null) {
+  const users = db.listUsers();
+  const payload = { ...extra, users, server_now: new Date().toISOString() };
+  if (userId != null) payload.user = users.find((u) => u.id === Number(userId)) || null;
+  return payload;
+}
+
 app.get('/api/users', (req, res) => {
-  res.json({ users: db.listUsers() });
+  res.json(usersPayload());
+});
+
+app.post('/api/users/:id/extend', (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    db.extendSubscription(id, { months: req.body?.months, days: req.body?.days });
+    res.json(usersPayload({}, id));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/users/:id/test-notice', async (req, res) => {
+  const id = Number(req.params.id);
+  const kind = req.body?.kind;
+  if (kind !== 'h2' && kind !== 'off') {
+    return res.status(400).json({ error: 'Jenis notifikasi uji harus h2 atau off.' });
+  }
+  if (!db.getUserById(id)) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+  res.json(await sendSubscriptionTestNotice(id, kind));
 });
 
 app.post('/api/users', (req, res) => {
@@ -110,8 +139,9 @@ app.post('/api/users', (req, res) => {
     const user = db.createUser({
       name: req.body?.name,
       phone: req.body?.phone,
+      plan: req.body?.plan,
     });
-    res.status(201).json({ user, users: db.listUsers() });
+    res.status(201).json(usersPayload({}, user.id));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -123,8 +153,9 @@ app.patch('/api/users/:id', (req, res) => {
       name: req.body?.name,
       phone: req.body?.phone,
       is_active: req.body?.is_active,
+      plan: req.body?.plan,
     });
-    res.json({ user, users: db.listUsers() });
+    res.json(usersPayload({}, user.id));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -133,7 +164,7 @@ app.patch('/api/users/:id', (req, res) => {
 app.delete('/api/users/:id', (req, res) => {
   try {
     const removed = db.deleteUser(Number(req.params.id));
-    res.json({ removed, users: db.listUsers() });
+    res.json(usersPayload({ removed }));
   } catch (err) {
     res.status(404).json({ error: err.message });
   }

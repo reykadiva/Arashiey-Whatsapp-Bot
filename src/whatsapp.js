@@ -8,8 +8,8 @@ import makeWASocket, {
 import QRCode from 'qrcode';
 import { config, log } from './config.js';
 import { handleText } from './bot.js';
-import { getActiveUserByPhone, updateUserChatJid } from './db.js';
-import { findActiveUserForCandidates, numberToJid, senderCandidates } from './jid.js';
+import { getUserByPhone, updateUserChatJid } from './db.js';
+import { findUserForCandidates, numberToJid, senderCandidates } from './jid.js';
 
 export const status = { state: 'starting', qr: null, me: null, updatedAt: Date.now() };
 
@@ -51,8 +51,8 @@ function extractText(message) {
   );
 }
 
-async function resolveActiveUser(s, candidates) {
-  const direct = findActiveUserForCandidates(candidates);
+async function resolveUser(s, candidates) {
+  const direct = findUserForCandidates(candidates);
   if (direct) return direct;
 
   // Pesan hanya membawa LID: cari nomor telepon dari pemetaan LID bawaan Baileys.
@@ -61,7 +61,7 @@ async function resolveActiveUser(s, candidates) {
       const pn = await s.signalRepository?.lidMapping?.getPNForLID?.(`${c.user}@lid`);
       if (pn) {
         const cleanPn = pn.split('@')[0].split(':')[0];
-        const user = getActiveUserByPhone(cleanPn);
+        const user = getUserByPhone(cleanPn);
         if (user) return user;
       }
     } catch (err) {
@@ -95,12 +95,18 @@ async function onMessage(s, m) {
   if (!text.trim()) return;
 
   const candidates = senderCandidates(key);
-  const user = await resolveActiveUser(s, candidates);
+  const user = await resolveUser(s, candidates);
   if (!user) {
     log.info(
       { sender: candidates.map((c) => `${c.user}@${c.server}`) },
-      'pesan ditolak: pengirim tidak terdaftar atau nonaktif',
+      'pesan ditolak: pengirim tidak terdaftar',
     );
+    return;
+  }
+
+  // Pengguna permanen yang dinonaktifkan admin ditolak senyap. Pengguna berlangganan dijawab bot.js dengan status layanan.
+  if (!user.is_active && user.subscription_type === 'permanent') {
+    log.info({ phone: user.phone }, 'pesan ditolak: pengguna permanen nonaktif');
     return;
   }
 

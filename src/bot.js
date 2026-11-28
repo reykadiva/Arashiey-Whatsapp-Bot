@@ -3,6 +3,7 @@ import {
   batchTaskAction,
   cancelOneOffRemindersByNumbers,
   createOneOffReminder,
+  deactivateExpiredUser,
   getUserById,
   listOneOffReminders,
   listTasks,
@@ -12,7 +13,13 @@ import {
   updateTaskText,
   updateUserReminders,
 } from './db.js';
-import { formatJakartaReminderLabel, parseOneOffSchedule } from './time.js';
+import {
+  describeSubscription,
+  formatJakartaDateTime,
+  formatJakartaReminderLabel,
+  formatRemaining,
+  parseOneOffSchedule,
+} from './time.js';
 
 const MARK = { pending: '❌', done: '✅' };
 const MAX_TEXT = 1000;
@@ -24,7 +31,7 @@ const SHORT_HELP = [
   '`1 ok` / `1 2 3 ok` selesai · `1 batal` batal selesai',
   '`1 edit teks` ubah · `1 hapus` / `1,2 hapus` hapus',
   '`rapihin` arsip yg selesai · `reset` sesi baru · `list` daftar',
-  '`ingetin 30m teks` / `jam` pengingat · `menu` bantuan',
+  '`ingetin 30m teks` / `jam` pengingat · `paket` masa aktif · `menu` bantuan',
 ].join('\n');
 
 const FULL_MENU = [
@@ -50,6 +57,9 @@ const FULL_MENU = [
   '• `jam` melihat status dan jadwal pengingat harian Anda.',
   '• `jam on` / `jam off` menyalakan atau mematikan pengingat harian.',
   '• `jam 08:00 13:30 20:00` mengatur jam pengingat harian (format 24 jam HH:MM).',
+  '',
+  '*Langganan*',
+  '• `paket` atau `status` melihat tipe paket, tanggal mulai, tanggal berakhir, dan sisa waktu Anda.',
   '',
   '• `menu` atau `help` menampilkan panduan ini.',
 ].join('\n');
@@ -243,15 +253,121 @@ function formatBatchResult(action, valid, invalid) {
   return mainMsg;
 }
 
+const TEST_BANNER =
+  '*[TES NOTIFIKASI]* Pesan ini hanya uji coba dari admin. Masa aktif dan status langganan Anda tidak berubah.';
+
+const STATUS_TEXT = {
+  permanent: 'Permanen',
+  active: 'Aktif',
+  trial: 'Trial aktif',
+  h2: 'Aktif, segera berakhir (H-2)',
+  off: 'Dinonaktifkan',
+  expired: 'Masa aktif habis',
+};
+
+function planLabel(info) {
+  if (info.permanent) return 'Permanen';
+  if (info.type === 'monthly') {
+    return info.months ? `Bulanan (${info.months} bulan, ${info.days} hari)` : 'Bulanan';
+  }
+  return info.days ? `Custom atau Trial (${info.days} hari)` : 'Custom atau Trial';
+}
+
+const whenText = (iso) => (iso ? formatJakartaDateTime(iso) : '-');
+
+export function formatSubscriptionStatus(user, nowDate = new Date()) {
+  const info = describeSubscription(user, nowDate);
+  const lines = [
+    '*Paket Langganan Anda*',
+    `Paket: ${planLabel(info)}`,
+    `Mulai: ${whenText(info.subscribed_at)}`,
+  ];
+  if (info.permanent) {
+    lines.push('Berakhir: tanpa batas waktu', 'Sisa waktu: tidak terbatas');
+  } else {
+    lines.push(
+      `Berakhir: ${whenText(info.expires_at)}`,
+      `Sisa waktu: ${info.expired ? 'habis' : formatRemaining(info.remaining_ms)}`,
+    );
+  }
+  lines.push(`Status: ${STATUS_TEXT[info.status]}`);
+  if (info.status === 'h2' || info.status === 'expired') lines.push('', 'Hubungi admin untuk perpanjangan.');
+  return lines.join('\n');
+}
+
+// Pesan H-2: sisa waktu lebih dulu, lalu tanggal berakhir dalam WIB.
+export function buildRenewalNotice(user, nowDate = new Date(), { test = false } = {}) {
+  const info = describeSubscription(user, nowDate);
+  const remaining = Math.max(0, info.remaining_ms ?? 0);
+  const lines = test ? [TEST_BANNER, ''] : [];
+  lines.push(
+    '*Pemberitahuan Perpanjangan Layanan*',
+    `Halo ${user.name}, masa aktif layanan Arashiey Bot Anda hampir habis.`,
+    `Sisa waktu: ${formatRemaining(remaining)}`,
+    `Berakhir: ${whenText(info.expires_at)}`,
+    '',
+    'Hubungi admin untuk memperpanjang sebelum masa aktif habis. Setelah habis, bot berhenti mencatat tugas dan mengirim pengingat sampai layanan diperpanjang.',
+  );
+  return lines.join('\n');
+}
+
+export function buildExpiredNotice(user, { test = false } = {}) {
+  const lines = test ? [TEST_BANNER, ''] : [];
+  lines.push(
+    '*Layanan Dinonaktifkan*',
+    `Halo ${user.name}, layanan Arashiey Bot Anda telah dinonaktifkan karena masa aktif berakhir.`,
+    `Berakhir: ${whenText(user.expires_at)}`,
+    '',
+    'Hubungi admin untuk perpanjangan. Data tugas Anda tetap tersimpan dan layanan aktif kembali otomatis setelah diperpanjang.',
+  );
+  return lines.join('\n');
+}
+
+export function buildServiceOffReply(info) {
+  if (info.expired) {
+    return [
+      `Layanan bot sedang nonaktif karena masa aktif telah habis pada ${whenText(info.expires_at)}.`,
+      '',
+      'Hubungi admin untuk perpanjangan agar layanan aktif kembali. Data tugas Anda tetap tersimpan.',
+    ].join('\n');
+  }
+  return [
+    `Layanan bot sedang dinonaktifkan oleh admin. Masa aktif Anda sampai ${whenText(info.expires_at)}.`,
+    '',
+    'Hubungi admin untuk mengaktifkannya kembali.',
+  ].join('\n');
+}
+
+// Dicek pada setiap pesan. Pengguna berlangganan yang sudah lewat expires_at dinonaktifkan di sini jika scheduler belum sempat.
+function serviceGate(userId, nowDate) {
+  const user = getUserById(userId);
+  if (!user) return { blocked: true, reply: null };
+  const info = describeSubscription(user, nowDate);
+  if (info.permanent) return user.is_active ? { blocked: false } : { blocked: true, reply: null };
+  if (info.expired) {
+    if (user.is_active) deactivateExpiredUser(user.id);
+    return { blocked: true, reply: buildServiceOffReply(info) };
+  }
+  if (!user.is_active) return { blocked: true, reply: buildServiceOffReply(info) };
+  return { blocked: false };
+}
+
 export function handleText(userId, raw, { nowDate = new Date() } = {}) {
   const text = raw.trim();
   if (!text) return null;
+
+  const gate = serviceGate(userId, nowDate);
+  if (gate.blocked) return gate.reply;
   const isSingleLine = !/[\r\n]/.test(text);
   const lower = text.toLowerCase();
 
   if (isSingleLine) {
     if (lower === 'menu' || lower === 'help') return FULL_MENU;
     if (lower === 'list') return recap(userId);
+
+    if (lower === 'paket' || lower === 'status') {
+      return formatSubscriptionStatus(getUserById(userId), nowDate);
+    }
 
     if (lower === 'rapihin') {
       const result = tidySession(userId);

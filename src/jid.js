@@ -1,4 +1,4 @@
-import { getActiveUserByPhone, normalizePhone } from './db.js';
+import { getActiveUserByPhone, getUserByPhone, normalizePhone } from './db.js';
 
 const PERSON_SERVERS = new Set(['s.whatsapp.net', 'c.us', 'lid']);
 
@@ -29,6 +29,15 @@ export function senderCandidates(key) {
 export function findActiveUserForCandidates(candidates) {
   for (const c of candidates) {
     const user = getActiveUserByPhone(c.user);
+    if (user) return user;
+  }
+  return null;
+}
+
+// Termasuk pengguna nonaktif: pengguna berlangganan yang habis masa aktifnya tetap perlu menerima balasan status.
+export function findUserForCandidates(candidates) {
+  for (const c of candidates) {
+    const user = getUserByPhone(c.user);
     if (user) return user;
   }
   return null;

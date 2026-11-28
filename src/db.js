@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import { config } from './config.js';
+import { DAY_MS, MONTH_DAYS, describeSubscription, parseCustomExpiry, toJakartaIso } from './time.js';
 
 const db = new Database(config.dbPath);
 db.pragma('journal_mode = WAL');
@@ -53,6 +54,13 @@ function hydrateUser(row) {
     reminder_enabled: row.reminder_enabled === 1,
     reminder_times: parseTimes(row.reminder_times),
     reminder_last: parseLastReminder(row.reminder_last),
+    subscription_type: row.subscription_type || 'permanent',
+    subscription_months: row.subscription_months ?? null,
+    subscription_days: row.subscription_days ?? null,
+    subscribed_at: row.subscribed_at || null,
+    expires_at: row.expires_at || null,
+    renewal_notified_at: row.renewal_notified_at || null,
+    expired_notified_at: row.expired_notified_at || null,
     created_at: row.created_at,
   };
 }
@@ -80,6 +88,29 @@ function migrate() {
   const userCols = db.prepare(`PRAGMA table_info(users)`).all().map((c) => c.name);
   if (!userCols.includes('reminder_last')) {
     db.exec(`ALTER TABLE users ADD COLUMN reminder_last TEXT`);
+  }
+
+  // Kolom langganan ditambahkan satu per satu. Semua pengguna lama otomatis permanen lewat DEFAULT.
+  const subscriptionColumns = [
+    [
+      'subscription_type',
+      `TEXT NOT NULL DEFAULT 'permanent' CHECK (subscription_type IN ('monthly', 'custom', 'permanent'))`,
+    ],
+    ['subscription_months', 'INTEGER'],
+    ['subscription_days', 'INTEGER'],
+    ['subscribed_at', 'TEXT'],
+    ['expires_at', 'TEXT'],
+    ['renewal_notified_at', 'TEXT'],
+    ['expired_notified_at', 'TEXT'],
+  ];
+  const existingUserCols = new Set(
+    db
+      .prepare(`PRAGMA table_info(users)`)
+      .all()
+      .map((c) => c.name),
+  );
+  for (const [column, ddl] of subscriptionColumns) {
+    if (!existingUserCols.has(column)) db.exec(`ALTER TABLE users ADD COLUMN ${column} ${ddl}`);
   }
 
   // Ambil pengaturan pengingat lama dari tabel settings jika pernah disimpan di versi single-user.
@@ -215,6 +246,14 @@ function migrate() {
     CREATE INDEX IF NOT EXISTS one_off_by_status_time ON one_off_reminders(status, remind_at);
     CREATE INDEX IF NOT EXISTS one_off_by_user ON one_off_reminders(user_id, status, remind_at);
   `);
+
+  // Pengguna lama belum punya tanggal mulai: isi dari created_at dalam format WIB.
+  const missingStart = db.prepare(`SELECT id, created_at FROM users WHERE subscribed_at IS NULL`).all();
+  const fillStart = db.prepare(`UPDATE users SET subscribed_at = ? WHERE id = ?`);
+  for (const row of missingStart) {
+    const created = new Date(row.created_at);
+    fillStart.run(toJakartaIso(Number.isNaN(created.getTime()) ? new Date() : created), row.id);
+  }
 }
 
 db.transaction(migrate)();
@@ -235,11 +274,19 @@ export function listUsers() {
     FROM one_off_reminders
     WHERE user_id = ? AND status = 'pending'
   `);
-  return rows.map((r) => ({
-    ...hydrateUser(r),
-    pending_count: pendingCountStmt.get(r.id).c,
-    one_off_count: oneOffCountStmt.get(r.id).c,
-  }));
+  const nowDate = new Date();
+  return rows.map((r) => {
+    const user = hydrateUser(r);
+    const subscription = describeSubscription(user, nowDate);
+    // Sisa waktu dihitung di klien per detik, jadi tidak ikut dikirim agar respons stabil antar polling.
+    delete subscription.remaining_ms;
+    return {
+      ...user,
+      subscription,
+      pending_count: pendingCountStmt.get(r.id).c,
+      one_off_count: oneOffCountStmt.get(r.id).c,
+    };
+  });
 }
 
 export function listActiveUsers() {
@@ -268,7 +315,7 @@ export function getActiveUserByPhone(rawPhone) {
   return hydrateUser(row);
 }
 
-export function createUser({ name, phone: rawPhone }) {
+export const createUser = db.transaction(({ name, phone: rawPhone, plan, nowDate = new Date() }) => {
   const cleanName = typeof name === 'string' ? name.trim() : '';
   if (!cleanName) throw new Error('Nama pengguna wajib diisi.');
   if (cleanName.length > 80) throw new Error('Nama maksimal 80 karakter.');
@@ -289,13 +336,20 @@ export function createUser({ name, phone: rawPhone }) {
     .run(cleanName, phone, JSON.stringify(DEFAULT_REMINDER_TIMES), now());
 
   const user = getUserById(info.lastInsertRowid);
+  // Paket tidak valid melempar error di sini dan seluruh transaksi (termasuk INSERT pengguna) dibatalkan.
+  applyPlan(user.id, plan ?? { type: 'permanent' }, nowDate);
   activeSession(user.id);
-  return user;
-}
+  return getUserById(user.id);
+});
 
-export function updateUser(id, patch = {}) {
-  const current = getUserById(id);
+export const updateUser = db.transaction((id, patch = {}) => {
+  const nowDate = patch.nowDate ?? new Date();
+  let current = getUserById(id);
   if (!current) throw new Error('Pengguna tidak ditemukan.');
+  if (patch.plan) {
+    applyPlan(current.id, patch.plan, nowDate);
+    current = getUserById(current.id);
+  }
 
   const nextName = patch.name !== undefined ? String(patch.name).trim() : current.name;
   if (!nextName) throw new Error('Nama pengguna tidak boleh kosong.');
@@ -314,6 +368,14 @@ export function updateUser(id, patch = {}) {
   const nextActive =
     patch.is_active !== undefined ? (patch.is_active ? 1 : 0) : current.is_active ? 1 : 0;
 
+  if (
+    nextActive === 1 &&
+    !current.is_active &&
+    describeSubscription(current, nowDate).expired
+  ) {
+    throw new Error('Langganan sudah habis. Perpanjang atau ubah paket dulu sebelum mengaktifkan layanan.');
+  }
+
   db.prepare(`UPDATE users SET name = ?, phone = ?, is_active = ? WHERE id = ?`).run(
     nextName,
     nextPhone,
@@ -321,7 +383,7 @@ export function updateUser(id, patch = {}) {
     current.id,
   );
   return getUserById(current.id);
-}
+});
 
 export function updateUserChatJid(userId, chatJid) {
   if (!userId || !chatJid || typeof chatJid !== 'string') return;
@@ -364,6 +426,115 @@ export const deleteUser = db.transaction((id) => {
   db.prepare(`DELETE FROM users WHERE id = ?`).run(userId);
   return current;
 });
+
+/* Langganan */
+
+const SUBSCRIPTION_TYPES = new Set(['monthly', 'custom', 'permanent']);
+const MAX_MONTHS = 60;
+const MAX_DAYS = 3650;
+
+function toWholeNumber(value, label, { min, max }) {
+  const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`${label} harus bilangan bulat ${min} sampai ${max}.`);
+  }
+  return n;
+}
+
+function resolvePlan(plan, nowDate) {
+  const type = plan?.type;
+  if (!SUBSCRIPTION_TYPES.has(type)) {
+    throw new Error('Tipe paket tidak valid. Pilih bulanan, custom atau trial, atau permanen.');
+  }
+  if (type === 'permanent') return { type, months: null, days: null, expiresAt: null };
+
+  if (type === 'monthly') {
+    const months = toWholeNumber(plan.months, 'Jumlah bulan', { min: 1, max: MAX_MONTHS });
+    const days = months * MONTH_DAYS;
+    return { type, months, days, expiresAt: toJakartaIso(new Date(nowDate.getTime() + days * DAY_MS)) };
+  }
+
+  if (plan.expiresAt) {
+    const { date, iso } = parseCustomExpiry(plan.expiresAt, nowDate);
+    const days = Math.ceil((date.getTime() - nowDate.getTime()) / DAY_MS);
+    return { type, months: null, days, expiresAt: iso };
+  }
+  const days = toWholeNumber(plan.days, 'Jumlah hari', { min: 1, max: MAX_DAYS });
+  return { type, months: null, days, expiresAt: toJakartaIso(new Date(nowDate.getTime() + days * DAY_MS)) };
+}
+
+// Paket baru dihitung dari sekarang, mengaktifkan layanan, dan mengosongkan penanda notifikasi.
+function applyPlan(userId, plan, nowDate) {
+  const user = getUserById(userId);
+  if (!user) throw new Error('Pengguna tidak ditemukan.');
+  const next = resolvePlan(plan, nowDate);
+  db.prepare(
+    `UPDATE users
+     SET subscription_type = ?, subscription_months = ?, subscription_days = ?,
+         subscribed_at = ?, expires_at = ?, renewal_notified_at = NULL, expired_notified_at = NULL,
+         is_active = 1
+     WHERE id = ?`,
+  ).run(next.type, next.months, next.days, toJakartaIso(nowDate), next.expiresAt, user.id);
+  return getUserById(user.id);
+}
+
+export const setSubscription = db.transaction((userId, plan, nowDate = new Date()) =>
+  applyPlan(userId, plan, nowDate),
+);
+
+// Masih berlaku: tambah dari expires_at. Sudah habis: hitung dari sekarang. Selalu mengaktifkan ulang layanan.
+export const extendSubscription = db.transaction((userId, input = {}, nowDate = new Date()) => {
+  const current = getUserById(userId);
+  if (!current) throw new Error('Pengguna tidak ditemukan.');
+  const months = toWholeNumber(input.months ?? 0, 'Jumlah bulan', { min: 0, max: MAX_MONTHS });
+  const days = toWholeNumber(input.days ?? 0, 'Jumlah hari', { min: 0, max: MAX_DAYS });
+  if (months + days === 0) throw new Error('Isi jumlah bulan atau hari perpanjangan.');
+  if (current.subscription_type === 'permanent' || !current.expires_at) {
+    throw new Error('Paket permanen tidak punya masa aktif. Ubah paket lewat Edit pengguna untuk memberi batas waktu.');
+  }
+
+  const addDays = months * MONTH_DAYS + days;
+  const expiresMs = Date.parse(current.expires_at);
+  const stillActive = expiresMs > nowDate.getTime();
+  const baseMs = stillActive ? expiresMs : nowDate.getTime();
+  const expiresAt = toJakartaIso(new Date(baseMs + addDays * DAY_MS));
+  const totalMonths = stillActive ? (current.subscription_months ?? 0) + months : months;
+  const totalDays = stillActive ? (current.subscription_days ?? 0) + addDays : addDays;
+  const subscribedAt = stillActive ? current.subscribed_at : toJakartaIso(nowDate);
+
+  db.prepare(
+    `UPDATE users
+     SET subscription_months = ?, subscription_days = ?, subscribed_at = ?, expires_at = ?,
+         renewal_notified_at = NULL, expired_notified_at = NULL, is_active = 1
+     WHERE id = ?`,
+  ).run(totalMonths || null, totalDays, subscribedAt, expiresAt, current.id);
+  return getUserById(current.id);
+});
+
+export function listSubscriptionUsers() {
+  return db
+    .prepare(`SELECT * FROM users WHERE subscription_type != 'permanent' AND expires_at IS NOT NULL ORDER BY id ASC`)
+    .all()
+    .map(hydrateUser);
+}
+
+export function markRenewalNotified(userId, nowDate = new Date()) {
+  db.prepare(`UPDATE users SET renewal_notified_at = ? WHERE id = ? AND renewal_notified_at IS NULL`).run(
+    toJakartaIso(nowDate),
+    Number(userId),
+  );
+}
+
+export function markExpiredNotified(userId, nowDate = new Date()) {
+  db.prepare(`UPDATE users SET expired_notified_at = ? WHERE id = ? AND expired_notified_at IS NULL`).run(
+    toJakartaIso(nowDate),
+    Number(userId),
+  );
+}
+
+export function deactivateExpiredUser(userId) {
+  return db.prepare(`UPDATE users SET is_active = 0 WHERE id = ? AND is_active = 1`).run(Number(userId)).changes > 0;
+}
 
 /* Sesi & Tugas Per Pengguna */
 

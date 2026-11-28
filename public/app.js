@@ -82,14 +82,273 @@ function confirmDialog({ title, body, confirmLabel, tone = 'danger' }) {
   });
 }
 
+/* Waktu server dan helper langganan */
+
+let serverOffsetMs = 0;
+
+function serverNowMs() {
+  return Date.now() + serverOffsetMs;
+}
+
+function syncServerClock(payload) {
+  if (!payload?.server_now) return;
+  const parsed = Date.parse(payload.server_now);
+  if (Number.isFinite(parsed)) serverOffsetMs = parsed - Date.now();
+}
+
+const subDateFmt = new Intl.DateTimeFormat('id-ID', {
+  timeZone: 'Asia/Jakarta',
+  day: '2-digit',
+  month: 'short',
+  year: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+const jakartaIsoFmt = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Jakarta',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+function formatSubDate(iso) {
+  if (!iso) return '-';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '-';
+  return `${subDateFmt.format(new Date(ms))} WIB`;
+}
+
+function toJakartaDatetimeLocal(iso) {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  return jakartaIsoFmt.format(new Date(ms)).replace(' ', 'T');
+}
+
+function formatCountdown(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return 'Sudah habis';
+  const totalSeconds = Math.floor(ms / 1000);
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const p = (n) => String(n).padStart(2, '0');
+  return days > 0 ? `${days} hari ${p(hours)}j ${p(minutes)}m ${p(seconds)}d` : `${p(hours)}j ${p(minutes)}m ${p(seconds)}d`;
+}
+
+function planTypeLabel(sub) {
+  if (!sub || sub.permanent) return 'Permanen';
+  if (sub.type === 'monthly') return `Bulanan (${sub.months || 1} bulan)`;
+  if (sub.days) return `Custom / Trial (${sub.days} hari)`;
+  return 'Custom (Tanggal WIB)';
+}
+
+function tickCountdowns() {
+  const nodes = document.querySelectorAll('.sub-countdown[data-expires]');
+  if (nodes.length === 0) return;
+  const now = serverNowMs();
+  let crossedExpiry = false;
+  for (const el of nodes) {
+    const expiresMs = Number(el.dataset.expires);
+    const remaining = expiresMs - now;
+    el.textContent = formatCountdown(remaining);
+    if (remaining <= 0 && el.dataset.wasActive === '1' && !el.dataset.expiredFired) {
+      el.dataset.expiredFired = '1';
+      crossedExpiry = true;
+    }
+  }
+  if (crossedExpiry) refreshUsers();
+}
+
+function createPlanPicker(prefix, initialUser = null, onChange = null) {
+  const radioName = `${prefix}-plan-type`;
+  const monthsInput = h('input', {
+    class: 'field',
+    id: `${prefix}-plan-months`,
+    type: 'number',
+    min: '1',
+    max: '60',
+    step: '1',
+  });
+  const daysInput = h('input', {
+    class: 'field',
+    id: `${prefix}-plan-days`,
+    type: 'number',
+    min: '1',
+    max: '3650',
+    step: '1',
+    placeholder: 'Contoh: 7',
+  });
+  const expiryInput = h('input', {
+    class: 'field',
+    id: `${prefix}-plan-expiry`,
+    type: 'datetime-local',
+  });
+
+  const radios = {
+    monthly: h('input', { type: 'radio', name: radioName, value: 'monthly' }),
+    custom: h('input', { type: 'radio', name: radioName, value: 'custom' }),
+    permanent: h('input', { type: 'radio', name: radioName, value: 'permanent' }),
+  };
+
+  const monthlyPanel = h(
+    'div',
+    { class: 'plan-panel' },
+    h('label', { class: 'label', for: `${prefix}-plan-months` }, 'Durasi bulanan (1 bulan = 30 hari)'),
+    monthsInput,
+    h('p', { class: 'hint' }, 'Layanan berakhir tepat saat memasuki hari ke-31 per bulan.'),
+  );
+
+  const quickButtons = [3, 7, 10].map((d) =>
+    h(
+      'button',
+      {
+        class: 'btn',
+        type: 'button',
+        onclick: () => {
+          daysInput.value = String(d);
+          expiryInput.value = '';
+          onChange?.();
+        },
+      },
+      d === 3 ? '3 hari (Trial)' : `${d} hari`,
+    ),
+  );
+
+  const customPanel = h(
+    'div',
+    { class: 'plan-panel' },
+    h('div', { class: 'quick-row' }, ...quickButtons),
+    h(
+      'div',
+      { class: 'plan-fields' },
+      h(
+        'div',
+        {},
+        h('label', { class: 'label', for: `${prefix}-plan-days` }, 'Durasi hari'),
+        daysInput,
+      ),
+      h(
+        'div',
+        {},
+        h('label', { class: 'label', for: `${prefix}-plan-expiry` }, 'Atau tanggal berakhir (WIB)'),
+        expiryInput,
+      ),
+    ),
+    h('p', { class: 'hint' }, 'Isi jumlah hari atau pilih tanggal & jam berakhir langsung dalam waktu WIB.'),
+  );
+
+  const permanentPanel = h(
+    'div',
+    { class: 'plan-panel' },
+    h('p', { class: 'hint' }, 'Pengguna permanen aktif tanpa batas waktu berakhir dan tanpa notifikasi otomatis.'),
+  );
+
+  const panels = { monthly: monthlyPanel, custom: customPanel, permanent: permanentPanel };
+
+  function syncVisibility() {
+    const mode = Object.keys(radios).find((k) => radios[k].checked) || 'monthly';
+    for (const [k, panel] of Object.entries(panels)) {
+      panel.hidden = k !== mode;
+    }
+  }
+
+  for (const r of Object.values(radios)) {
+    r.addEventListener('change', () => {
+      syncVisibility();
+      onChange?.();
+    });
+  }
+  monthsInput.addEventListener('input', () => onChange?.());
+  daysInput.addEventListener('input', () => {
+    if (daysInput.value.trim()) expiryInput.value = '';
+    onChange?.();
+  });
+  expiryInput.addEventListener('input', () => {
+    if (expiryInput.value.trim()) daysInput.value = '';
+    onChange?.();
+  });
+
+  function reset(userLike = null) {
+    const sub = userLike?.subscription || { type: 'monthly', months: 1 };
+    const mode = sub.type === 'custom' || sub.type === 'permanent' ? sub.type : 'monthly';
+    for (const [k, r] of Object.entries(radios)) r.checked = k === mode;
+    monthsInput.value = String(sub.months || 1);
+    if (sub.type === 'custom') {
+      if (sub.days) {
+        daysInput.value = String(sub.days);
+        expiryInput.value = '';
+      } else {
+        daysInput.value = '';
+        expiryInput.value = toJakartaDatetimeLocal(sub.expires_at);
+      }
+    } else {
+      daysInput.value = '7';
+      expiryInput.value = '';
+    }
+    syncVisibility();
+  }
+
+  function getPlan() {
+    const mode = Object.keys(radios).find((k) => radios[k].checked) || 'monthly';
+    if (mode === 'permanent') return { type: 'permanent' };
+    if (mode === 'monthly') {
+      const months = Number(monthsInput.value);
+      if (!Number.isInteger(months) || months < 1 || months > 60) {
+        throw new Error('Jumlah bulan harus angka bulat 1 sampai 60.');
+      }
+      return { type: 'monthly', months };
+    }
+    const rawExpiry = expiryInput.value.trim();
+    if (rawExpiry) return { type: 'custom', expiresAt: rawExpiry };
+    const days = Number(daysInput.value);
+    if (!Number.isInteger(days) || days < 1 || days > 3650) {
+      throw new Error('Isi jumlah hari (1-3650) atau pilih tanggal berakhir WIB.');
+    }
+    return { type: 'custom', days };
+  }
+
+  reset(initialUser);
+
+  const el = h(
+    'fieldset',
+    { class: 'plan-picker' },
+    h('legend', { class: 'label' }, 'Paket langganan'),
+    h(
+      'div',
+      { class: 'plan-options' },
+      h('label', { class: 'plan-option' }, radios.monthly, 'Bulanan'),
+      h('label', { class: 'plan-option' }, radios.custom, 'Custom / Trial'),
+      h('label', { class: 'plan-option' }, radios.permanent, 'Permanen'),
+    ),
+    monthlyPanel,
+    customPanel,
+    permanentPanel,
+  );
+
+  return { el, getPlan, reset };
+}
+
 const editDialog = $('#edit-user-dialog');
 function openEditUserDialog(user) {
   $('#edit-user-phone').textContent = `Nomor: +${user.phone}`;
   const input = $('#edit-user-name');
   const errEl = $('#edit-user-error');
   const saveBtn = $('#edit-user-save');
+  const planMount = $('#edit-user-plan-mount');
   input.value = user.name;
   errEl.textContent = '';
+
+  let planDirty = false;
+  const picker = createPlanPicker('edit', user, () => {
+    planDirty = true;
+  });
+  planMount.replaceChildren(picker.el);
 
   return new Promise((resolve) => {
     const cancel = () => editDialog.close();
@@ -98,15 +357,25 @@ function openEditUserDialog(user) {
     };
     const submit = async (e) => {
       e.preventDefault();
+      errEl.textContent = '';
       const name = input.value.trim();
       if (!name) {
         errEl.textContent = 'Nama pengguna tidak boleh kosong.';
         input.focus();
         return;
       }
+      const body = { name };
+      if (planDirty) {
+        try {
+          body.plan = picker.getPlan();
+        } catch (err) {
+          errEl.textContent = err.message;
+          return;
+        }
+      }
       saveBtn.disabled = true;
       try {
-        const data = await api(`/api/users/${user.id}`, { method: 'PATCH', body: { name } });
+        const data = await api(`/api/users/${user.id}`, { method: 'PATCH', body });
         editDialog.close();
         resolve(data);
       } catch (err) {
@@ -210,12 +479,14 @@ function renderUserSwitcher() {
     ),
   );
 
+  const sub = current.subscription;
   meta.replaceChildren(
     h(
       'span',
       { class: `tag ${current.is_active ? 'tag-done' : 'tag-pending'}` },
       current.is_active ? 'Akses aktif' : 'Akses nonaktif',
     ),
+    sub ? h('span', { class: `tag tag-sub-${sub.status}` }, sub.label) : null,
     h('span', { class: 'muted small' }, `JID: ${current.chat_jid || `${current.phone}@s.whatsapp.net`}`),
   );
 }
@@ -352,8 +623,35 @@ async function refreshStatus() {
 
 let lastUsersKey = '';
 
+function usersStateKey() {
+  return JSON.stringify([
+    selectedUserId,
+    usersList.map((u) => {
+      const s = u.subscription;
+      return [
+        u.id,
+        u.name,
+        u.phone,
+        u.is_active,
+        u.pending_count,
+        u.one_off_count,
+        u.reminder_enabled,
+        u.reminder_times,
+        s?.type,
+        s?.months,
+        s?.days,
+        s?.subscribed_at,
+        s?.expires_at,
+        s?.renewal_notified_at,
+        s?.expired_notified_at,
+        s?.status,
+      ];
+    }),
+  ]);
+}
+
 function renderUsersPanel(force = false) {
-  const key = JSON.stringify([usersList, selectedUserId]);
+  const key = usersStateKey();
   if (key === lastUsersKey && !force) return;
   lastUsersKey = key;
 
@@ -377,6 +675,7 @@ function renderUsersPanel(force = false) {
       return;
     }
 
+    const nowMs = serverNowMs();
     container.replaceChildren(
       h(
         'ul',
@@ -384,6 +683,39 @@ function renderUsersPanel(force = false) {
         usersList.map((u) => {
           const isCurrent = u.id === selectedUserId;
           const oneOffPart = u.one_off_count ? ` · ${u.one_off_count} sekali jalan` : '';
+          const sub = u.subscription || {
+            type: 'permanent',
+            permanent: true,
+            status: u.is_active ? 'permanent' : 'off',
+            label: u.is_active ? 'Permanen' : 'Off',
+          };
+          const expiresMs = !sub.permanent && sub.expires_at ? Date.parse(sub.expires_at) : NaN;
+          const isStillActiveTime = Number.isFinite(expiresMs) && expiresMs > nowMs;
+
+          const countdownEl = sub.permanent
+            ? h('dd', { class: 'sub-countdown' }, 'Tanpa batas')
+            : h(
+                'dd',
+                {
+                  class: 'sub-countdown',
+                  'data-expires': String(expiresMs),
+                  'data-was-active': isStillActiveTime && u.is_active ? '1' : '0',
+                },
+                formatCountdown(expiresMs - nowMs),
+              );
+
+          const h2Status = sub.permanent
+            ? 'Tidak berlaku'
+            : sub.renewal_notified_at
+              ? `Terkirim (${formatSubDate(sub.renewal_notified_at)})`
+              : 'Belum dikirim';
+
+          const offStatus = sub.permanent
+            ? 'Tidak berlaku'
+            : sub.expired_notified_at
+              ? `Terkirim (${formatSubDate(sub.expired_notified_at)})`
+              : 'Belum dikirim';
+
           return h(
             'li',
             { class: 'user-row' },
@@ -394,11 +726,7 @@ function renderUsersPanel(force = false) {
                 'div',
                 { class: 'user-name-line' },
                 h('span', { class: 'user-name' }, u.name),
-                h(
-                  'span',
-                  { class: `tag ${u.is_active ? 'tag-done' : 'tag-pending'}` },
-                  u.is_active ? 'Aktif' : 'Nonaktif',
-                ),
+                h('span', { class: `tag tag-sub-${sub.status}` }, sub.label),
                 isCurrent ? h('span', { class: 'tag', style: 'color: var(--accent)' }, 'Sedang dipilih') : null,
               ),
               h(
@@ -440,11 +768,11 @@ function renderUsersPanel(force = false) {
                   onclick: async () => {
                     const updated = await openEditUserDialog(u);
                     if (!updated) return;
-                    applyUsersResponse(updated.users);
-                    toast(`Nama diperbarui menjadi ${updated.user.name}.`, 'ok');
+                    applyUsersResponse(updated);
+                    toast(`Data ${updated.user.name} diperbarui.`, 'ok');
                   },
                 },
-                'Edit nama',
+                'Edit',
               ),
               h(
                 'button',
@@ -459,7 +787,7 @@ function renderUsersPanel(force = false) {
                         method: 'PATCH',
                         body: { is_active: next },
                       });
-                      applyUsersResponse(data.users);
+                      applyUsersResponse(data);
                       await refreshStatus();
                       toast(
                         next ? `Akses ${u.name} diaktifkan.` : `Akses ${u.name} dinonaktifkan.`,
@@ -485,13 +813,118 @@ function renderUsersPanel(force = false) {
                     if (!yes) return;
                     await guarded(btn, async () => {
                       const data = await api(`/api/users/${u.id}`, { method: 'DELETE' });
-                      applyUsersResponse(data.users);
+                      applyUsersResponse(data);
                       await Promise.all([refreshStatus(), refreshTasks(true)]);
                       toast(`Pengguna ${u.name} dihapus.`);
                     });
                   },
                 },
                 'Hapus',
+              ),
+            ),
+            h(
+              'div',
+              { class: 'user-sub' },
+              h(
+                'dl',
+                { class: 'sub-grid' },
+                h('div', {}, h('dt', {}, 'Paket'), h('dd', {}, planTypeLabel(sub))),
+                h('div', {}, h('dt', {}, 'Mulai'), h('dd', {}, formatSubDate(sub.subscribed_at))),
+                h(
+                  'div',
+                  {},
+                  h('dt', {}, 'Berakhir'),
+                  h('dd', {}, sub.permanent ? 'Tanpa batas waktu' : formatSubDate(sub.expires_at)),
+                ),
+                h('div', {}, h('dt', {}, 'Sisa waktu'), countdownEl),
+                h('div', {}, h('dt', {}, 'Notif H-2'), h('dd', {}, h2Status)),
+                h('div', {}, h('dt', {}, 'Notif Off'), h('dd', {}, offStatus)),
+              ),
+              h(
+                'div',
+                { class: 'sub-actions' },
+                sub.permanent
+                  ? null
+                  : h(
+                      'button',
+                      {
+                        class: 'btn',
+                        type: 'button',
+                        'data-focus': `user-ext-m-${u.id}`,
+                        onclick: (e) =>
+                          guarded(e.currentTarget, async () => {
+                            const data = await api(`/api/users/${u.id}/extend`, {
+                              method: 'POST',
+                              body: { months: 1 },
+                            });
+                            applyUsersResponse(data);
+                            await refreshStatus();
+                            toast(`Langganan ${u.name} diperpanjang +1 bulan (30 hari).`, 'ok');
+                          }),
+                      },
+                      '+1 Bulan',
+                    ),
+                sub.permanent
+                  ? null
+                  : h(
+                      'button',
+                      {
+                        class: 'btn',
+                        type: 'button',
+                        'data-focus': `user-ext-d-${u.id}`,
+                        onclick: (e) =>
+                          guarded(e.currentTarget, async () => {
+                            const data = await api(`/api/users/${u.id}/extend`, {
+                              method: 'POST',
+                              body: { days: 7 },
+                            });
+                            applyUsersResponse(data);
+                            await refreshStatus();
+                            toast(`Langganan ${u.name} diperpanjang +7 hari.`, 'ok');
+                          }),
+                      },
+                      '+7 Hari',
+                    ),
+                h(
+                  'button',
+                  {
+                    class: 'btn',
+                    type: 'button',
+                    'data-focus': `user-test-h2-${u.id}`,
+                    onclick: (e) =>
+                      guarded(e.currentTarget, async () => {
+                        const data = await api(`/api/users/${u.id}/test-notice`, {
+                          method: 'POST',
+                          body: { kind: 'h2' },
+                        });
+                        toast(
+                          data.sent ? `Notifikasi uji H-2 terkirim ke ${u.name}.` : data.reason || 'Gagal mengirim.',
+                          data.sent ? 'ok' : 'error',
+                        );
+                      }),
+                  },
+                  'Test Notif H-2',
+                ),
+                h(
+                  'button',
+                  {
+                    class: 'btn',
+                    type: 'button',
+                    'data-focus': `user-test-off-${u.id}`,
+                    onclick: (e) =>
+                      guarded(e.currentTarget, async () => {
+                        const data = await api(`/api/users/${u.id}/test-notice`, {
+                          method: 'POST',
+                          body: { kind: 'off' },
+                        });
+                        toast(
+                          data.sent ? `Notifikasi uji Off terkirim ke ${u.name}.` : data.reason || 'Gagal mengirim.',
+                          data.sent ? 'ok' : 'error',
+                        );
+                      }),
+                  },
+                  'Test Notif Off',
+                ),
               ),
             ),
           );
@@ -501,8 +934,13 @@ function renderUsersPanel(force = false) {
   });
 }
 
-function applyUsersResponse(users) {
-  usersList = users;
+function applyUsersResponse(payload) {
+  if (Array.isArray(payload)) {
+    usersList = payload;
+  } else {
+    syncServerClock(payload);
+    usersList = payload?.users || [];
+  }
   if (usersList.length === 0) {
     setSelectedUserId(null);
   } else if (!usersList.some((u) => u.id === selectedUserId)) {
@@ -515,7 +953,7 @@ function applyUsersResponse(users) {
 async function refreshUsers() {
   try {
     const data = await api('/api/users');
-    applyUsersResponse(data.users);
+    applyUsersResponse(data);
   } catch (err) {
     $('#users-list').setAttribute('aria-busy', 'false');
     $('#users-list').replaceChildren(
@@ -529,6 +967,9 @@ async function refreshUsers() {
     );
   }
 }
+
+const addPlanPicker = createPlanPicker('add', { subscription: { type: 'monthly', months: 1 } });
+$('#user-plan-mount').replaceChildren(addPlanPicker.el);
 
 $('#user-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -550,17 +991,26 @@ $('#user-form').addEventListener('submit', async (event) => {
     return;
   }
 
+  let plan;
+  try {
+    plan = addPlanPicker.getPlan();
+  } catch (err) {
+    errorEl.textContent = err.message;
+    return;
+  }
+
   const button = event.submitter || $('#user-submit-btn');
   await guarded(button, async () => {
     try {
       const data = await api('/api/users', {
         method: 'POST',
-        body: { name, phone },
+        body: { name, phone, plan },
       });
       setSelectedUserId(data.user.id);
-      applyUsersResponse(data.users);
+      applyUsersResponse(data);
       nameInput.value = '';
       phoneInput.value = '';
+      addPlanPicker.reset({ subscription: { type: 'monthly', months: 1 } });
       nameInput.focus();
       await Promise.all([refreshStatus(), refreshTasks(true)]);
       toast(`Pengguna ${data.user.name} (+${data.user.phone}) ditambahkan.`, 'ok');
@@ -1360,6 +1810,11 @@ async function boot() {
 }
 
 boot();
+
+setInterval(() => {
+  if (document.hidden) return;
+  tickCountdowns();
+}, 1000);
 
 setInterval(() => {
   if (document.hidden) return;

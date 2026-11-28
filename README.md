@@ -9,16 +9,19 @@ Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persist
 1. **Multi-User Isolation:** Each registered user has an isolated active session, task list, daily reminder schedule, one-off reminder queue, and session archive. Users can be added, renamed, enabled/disabled, or deleted live from the Web Dashboard without editing `.env` or restarting the server.
 2. **Single & Multi-Line Capture:** Regular or forwarded messages (including multi-line shopping lists or captioned media) from an active user are recorded into that user's active session. Multi-line messages are split automatically per non-empty line with simple list prefixes (`- `, `• `, `1. `, `2) `, `[ ] `) stripped cleanly.
 3. **Bulk Actions & Session Tidying (`rapihin`):** Users can complete, undo (`batal`), or delete (`hapus`) single or multiple task numbers in one transaction (`1 2 3 ok`, `1,2 hapus`), edit task text (`1 edit ...`), reset sessions, or run `rapihin` to archive completed (`done`) tasks while carrying remaining `pending` tasks into a fresh session renumbered from `1`.
-4. **Daily & One-Off Reminders (Anti-Ban):** A timezone-aware (`Asia/Jakarta` / WIB) scheduler checks both recurring daily schedules and `one_off_reminders` (`ingetin 30m ...`, `ingetin 16:30 ...`) every minute, dispatching due messages sequentially with a randomized 3 to 8 second anti-ban delay between deliveries.
-5. **WAL-Safe Database Backup:** Admins can download an instant SQLite snapshot (`db.backup`) from the dashboard, and an automated weekly job sends a snapshot every Sunday at `03:00` WIB as a WhatsApp document to `BACKUP_TARGET` (or the first active user).
+4. **Daily & One-Off Reminders (Anti-Ban):** A timezone-aware (`Asia/Jakarta` / WIB) scheduler checks recurring daily schedules, `one_off_reminders` (`ingetin 30m ...`, `ingetin 16:30 ...`), and subscription expiry notices every minute, dispatching due messages sequentially with a randomized 3 to 8 second anti-ban delay between deliveries.
+5. **Real-Time Subscription Control:** Users can run on `monthly` (30 days per month, expiring upon entering day 31), `custom` / trial (3, 7, 10, or custom days, or explicit WIB expiry date and time), or `permanent` plans. Expired accounts are blocked in real time on incoming messages and automatically deactivated by the scheduler, while extending reactivates access seamlessly.
+6. **WAL-Safe Database Backup:** Admins can download an instant SQLite snapshot (`db.backup`) from the dashboard, and an automated weekly job sends a snapshot every Sunday at `03:00` WIB as a WhatsApp document to `BACKUP_TARGET` (or the first active user).
 
 ## Key Features
 
 ### WhatsApp Bot
 - **Baileys v7 Bridge:** Uses `useMultiFileAuthState` in `auth_info/` with automatic reconnection (stops only on `loggedOut`) and live QR code generation (Data URL for the dashboard + terminal fallback).
 - **Baileys v7 JID Normalization & `chat_jid` Tracking:** Supports `remoteJid`, `remoteJidAlt`, `participant`, and `participantAlt` for private and group chats, with LID-to-phone-number lookup fallback. Automatically stores each user's latest `chat_jid` for reliable reminder delivery.
-- **Dynamic SQLite Whitelist (Fail-Closed):** Evaluates `is_active = 1` directly from the `users` table on every incoming message. If no active users exist, all incoming messages are rejected.
-- **Automatic Schema Migration & Initial Seed:** Safe automatic schema migration for older `bot.db` files (including `users` and `one_off_reminders`). Seeds initial users from `ALLOWED_NUMBERS` in `.env` when `users` is empty on startup.
+- **Dynamic Whitelist & Real-Time Subscription Gate:** Evaluates `is_active = 1` and subscription expiry (`Asia/Jakarta`) on every incoming message. Expired or disabled subscribed accounts receive a status reply with expiry time in WIB, while permanently deactivated users stay blocked silently. If no active users exist, incoming messages are rejected (fail-closed).
+- **Automatic Schema Migration & Initial Seed:** Safe automatic schema migration for older `bot.db` files (including `users`, subscription columns defaulting legacy users to `permanent`, and `one_off_reminders`). Seeds initial users from `ALLOWED_NUMBERS` in `.env` when `users` is empty on startup.
+- **Automated H-2 Renewal & Deactivation Notices:** Sends a one-time renewal reminder when a timed subscription reaches `<= 48` hours remaining (`H-2`), and automatically sets `is_active = 0` with a deactivation notice once `expires_at` passes, using a staggered 3-8 second anti-ban delay.
+- **Subscription Self-Check (`paket` / `status`):** Users can check their active plan, start date, WIB expiry date, remaining time, and subscription status directly over WhatsApp.
 - **Bulk Commands & Multi-Line Splitting:** Supports multi-number operations (`1 2 3 ok`, `1,2,3 oke`, `1 2 hapus`, `1 2 batal`) with deduplication in a single SQLite transaction, plus automatic line-by-line splitting for multi-line messages.
 - **Session Tidying (`rapihin`):** Archives completed tasks to session history while moving unfinished `pending` tasks into a new active session numbered cleanly from `1`.
 - **One-Off Reminders (`ingetin`):** Supports relative durations (`30m`, `2j`, `1j30m`) and specific WIB 24-hour times (`16:30` or `16.30`, automatically rolling over to tomorrow if the time has already passed today), plus listing and bulk cancellation.
@@ -26,7 +29,7 @@ Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persist
 
 ### Web Dashboard
 - **Password-Protected with Login Rate Limiting:** Guarded by `DASHBOARD_PASSWORD` using `HttpOnly`, `SameSite=Strict` session cookies. Limits failed login attempts to a maximum of 5 per IP within a 15-minute window (`HTTP 429`), resetting automatically on a successful login or after the window expires.
-- **Multi-User Management (`Pengguna` Tab):** Add users with automatic phone normalization (`08xxx` or `+628xxx` to `628xxx`), edit user names, toggle active access instantly, or delete users.
+- **Multi-User & Subscription Management (`Pengguna` Tab):** Add and edit users with automatic phone normalization (`08xxx` or `+628xxx` to `628xxx`), configure `Bulanan` (30 days/month), `Custom / Trial` (3/7/10-day quick presets, custom day counts, or explicit WIB date/time), or `Permanen` plans, track real-time server-synced countdowns (`server_now`), inspect H-2 and Off notice states, extend access with `+1 Bulan` / `+7 Hari`, or trigger non-mutating `Test Notif H-2` / `Test Notif Off` checks.
 - **Account Switcher & Session Controls:** Switch between registered users to add single/multi-line tasks, toggle completion, delete tasks, tidy completed tasks (`Rapihin sesi`), or archive the entire session (`Reset sesi`).
 - **Daily & One-Off Reminder Management (`Pengingat` Tab):** Configure recurring daily `HH:MM` WIB schedules, send manual test reminders, and view, schedule, or cancel active one-off reminders per user.
 - **One-Click & Weekly Automated Backup:** Download a WAL-safe SQLite snapshot directly via `Unduh Backup` in the top bar, plus automated weekly WhatsApp document backups every Sunday at `03:00` WIB.
@@ -58,12 +61,12 @@ Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persist
 │   └── login.js            # Login form handler
 ├── src/                    # Backend modules
 │   ├── auth.js             # Cookie session store and 15-minute IP login rate limiter
-│   ├── bot.js              # Per-user Indonesian command parser, bulk & ingetin handlers
+│   ├── bot.js              # Per-user Indonesian command parser, subscription gate, bulk & ingetin handlers
 │   ├── config.js           # Environment config and Pino logger
-│   ├── db.js               # SQLite schema, auto-migration, users, sessions, tasks, one-off, backup
+│   ├── db.js               # SQLite schema, auto-migration, users, subscriptions, sessions, tasks, backup
 │   ├── jid.js              # Baileys v7 JID normalization and dynamic SQLite user lookup
-│   ├── scheduler.js        # Anti-ban daily & one-off reminder cron + Sunday 03:00 WIB backup
-│   ├── time.js             # Asia/Jakarta (WIB) wall-clock & relative/clock schedule parser
+│   ├── scheduler.js        # Anti-ban subscription notices, daily/one-off reminders & weekly backup
+│   ├── time.js             # Asia/Jakarta (WIB) wall-clock, subscription & schedule parser
 │   └── whatsapp.js         # Baileys socket lifecycle, QR, message listener, document sender
 ├── .env.example            # Environment variable template
 ├── .gitignore              # Ignores dependencies, secrets, auth, and DB/backup files
@@ -92,6 +95,7 @@ Send messages from an active registered user's WhatsApp number (messages from th
 | `jam` | `jam` | Shows the user's current daily reminder status (`Aktif` / `Mati`) and `HH:MM` schedule (WIB). |
 | `jam on` / `jam off` | `jam on` | Enables or disables recurring daily reminders for the user. |
 | `jam <HH:MM ...>` | `jam 08:00 13:30 20:00` | Updates the user's personal daily reminder schedule (24-hour `HH:MM` format, validated). |
+| `paket` / `status` | `paket` | Displays the user's active plan, start time, WIB expiry date, remaining time, and status. |
 | `menu` / `help` | `menu` | Displays the complete Indonesian command guide. |
 
 ## Environment Variables

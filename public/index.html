@@ -156,7 +156,7 @@
           <div class="panel-head">
             <h2 class="text-2xl">Daftar pengguna</h2>
             <p class="muted small">
-              Kelola akses whitelist bot secara langsung tanpa perlu mengubah .env atau restart server.
+              Kelola akses whitelist bot dan masa aktif langganan secara langsung tanpa perlu mengubah .env atau restart server.
             </p>
           </div>
           <div class="panel-body">
@@ -188,11 +188,12 @@
                     required
                   />
                 </div>
-                <div class="user-add-submit">
-                  <button class="btn btn-primary" type="submit" id="user-submit-btn">Tambah pengguna</button>
-                </div>
               </div>
               <p class="hint">Format 08xxx atau +628xxx otomatis dinormalisasi menjadi 628xxx.</p>
+              <div id="user-plan-mount" class="mt-4"></div>
+              <div class="user-add-submit mt-4">
+                <button class="btn btn-primary" type="submit" id="user-submit-btn">Tambah pengguna</button>
+              </div>
               <p class="error-text mt-2" id="user-form-error" role="alert"></p>
             </form>
 
@@ -215,14 +216,15 @@
 
     <dialog id="edit-user-dialog" aria-labelledby="edit-user-title" closedby="any">
       <form id="edit-user-form" novalidate>
-        <h2 id="edit-user-title">Edit nama pengguna</h2>
+        <h2 id="edit-user-title">Edit pengguna</h2>
         <p class="muted small" id="edit-user-phone" style="margin-bottom: 1rem"></p>
         <label class="label" for="edit-user-name">Nama pengguna</label>
         <input class="field" id="edit-user-name" name="name" type="text" maxlength="80" required />
+        <div id="edit-user-plan-mount" class="mt-4"></div>
         <p class="error-text" id="edit-user-error" role="alert" style="min-height: 1.25rem; margin-top: 0.5rem"></p>
         <div class="dialog-actions">
           <button class="btn" type="button" id="edit-user-cancel">Batal</button>
-          <button class="btn btn-primary" type="submit" id="edit-user-save">Simpan nama</button>
+          <button class="btn btn-primary" type="submit" id="edit-user-save">Simpan perubahan</button>
         </div>
       </form>
     </dialog>
