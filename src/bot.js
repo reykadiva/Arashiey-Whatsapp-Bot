@@ -7,6 +7,7 @@ import {
   getUserById,
   listOneOffReminders,
   listTasks,
+  onUserSubscriptionUpdated,
   resetSession,
   taskByNumber,
   tidySession,
@@ -23,8 +24,32 @@ import {
 
 const MARK = { pending: '❌', done: '✅' };
 const MAX_TEXT = 1000;
+export const MAX_INCOMING_TEXT = 2000;
+export const MAX_TASK_LINES = 25;
+export const SERVICE_GATE_COOLDOWN_MS = 12 * 60 * 60 * 1000;
+const MAX_COOLDOWN_ENTRIES = 10_000;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const LIST_PREFIX_RE = /^(?:[-*•‣⁃+\u2013\u2014]|\[\s?\]|\d{1,3}[.)]|\(\d{1,3}\))\s+/;
+
+const serviceGateCooldowns = new Map();
+
+export function resetServiceGateCooldown(userId) {
+  const uid = Number(userId);
+  if (!uid) return;
+  for (const [jid, entry] of serviceGateCooldowns.entries()) {
+    if (entry.userId === uid) serviceGateCooldowns.delete(jid);
+  }
+}
+
+export function pruneServiceGateCooldowns(nowMs = Date.now()) {
+  for (const [jid, entry] of serviceGateCooldowns.entries()) {
+    if (nowMs - entry.sentAt >= SERVICE_GATE_COOLDOWN_MS) {
+      serviceGateCooldowns.delete(jid);
+    }
+  }
+}
+
+onUserSubscriptionUpdated((userId) => resetServiceGateCooldown(userId));
 
 const SHORT_HELP = [
   'Perintah:',
@@ -66,12 +91,22 @@ const FULL_MENU = [
 
 const line = (t) => `${t.n}. ${MARK[t.status]} ${t.text}`;
 
-export function parseTaskLines(raw) {
-  return String(raw || '')
+function splitTaskLines(raw, maxLines = MAX_TASK_LINES) {
+  const all = String(raw || '')
     .split(/\r?\n/)
     .map((l) => l.trim().replace(LIST_PREFIX_RE, '').trim())
     .filter(Boolean)
     .map((l) => l.slice(0, MAX_TEXT));
+  const limit = Number.isInteger(maxLines) && maxLines > 0 ? maxLines : MAX_TASK_LINES;
+  return {
+    lines: all.slice(0, limit),
+    totalCount: all.length,
+    truncatedCount: Math.max(0, all.length - limit),
+  };
+}
+
+export function parseTaskLines(raw, { maxLines = MAX_TASK_LINES } = {}) {
+  return splitTaskLines(raw, maxLines).lines;
 }
 
 export function recap(userId) {
@@ -339,25 +374,45 @@ export function buildServiceOffReply(info) {
 }
 
 // Dicek pada setiap pesan. Pengguna berlangganan yang sudah lewat expires_at dinonaktifkan di sini jika scheduler belum sempat.
-function serviceGate(userId, nowDate) {
+// Balasan status dibatasi maksimal 1x setiap 12 jam per JID agar pengguna spam tidak memicu balasan berulang.
+function serviceGate(userId, nowDate, jid = null) {
   const user = getUserById(userId);
   if (!user) return { blocked: true, reply: null };
   const info = describeSubscription(user, nowDate);
   if (info.permanent) return user.is_active ? { blocked: false } : { blocked: true, reply: null };
-  if (info.expired) {
-    if (user.is_active) deactivateExpiredUser(user.id);
-    return { blocked: true, reply: buildServiceOffReply(info) };
+
+  const shouldBlock = info.expired || !user.is_active;
+  if (!shouldBlock) return { blocked: false };
+
+  const nowMs = nowDate.getTime();
+  const gateKey = jid || user.chat_jid || `${user.phone}@s.whatsapp.net`;
+  const existing = serviceGateCooldowns.get(gateKey);
+  if (existing && nowMs - existing.sentAt < SERVICE_GATE_COOLDOWN_MS) {
+    return { blocked: true, reply: null };
   }
-  if (!user.is_active) return { blocked: true, reply: buildServiceOffReply(info) };
-  return { blocked: false };
+
+  if (info.expired && user.is_active) deactivateExpiredUser(user.id);
+
+  if (serviceGateCooldowns.size >= MAX_COOLDOWN_ENTRIES) {
+    pruneServiceGateCooldowns(nowMs);
+    if (serviceGateCooldowns.size >= MAX_COOLDOWN_ENTRIES) {
+      serviceGateCooldowns.delete(serviceGateCooldowns.keys().next().value);
+    }
+  }
+  serviceGateCooldowns.set(gateKey, { userId: user.id, sentAt: nowMs });
+  return { blocked: true, reply: buildServiceOffReply(info) };
 }
 
-export function handleText(userId, raw, { nowDate = new Date() } = {}) {
-  const text = raw.trim();
+export function handleText(userId, raw, { nowDate = new Date(), jid = null } = {}) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
   if (!text) return null;
 
-  const gate = serviceGate(userId, nowDate);
+  const gate = serviceGate(userId, nowDate, jid);
   if (gate.blocked) return gate.reply;
+
+  if (text.length > MAX_INCOMING_TEXT) {
+    return `Pesan terlalu panjang (${text.length} karakter, maksimal ${MAX_INCOMING_TEXT} karakter). Persingkat atau bagi pesan Anda.`;
+  }
   const isSingleLine = !/[\r\n]/.test(text);
   const lower = text.toLowerCase();
 
@@ -420,11 +475,16 @@ export function handleText(userId, raw, { nowDate = new Date() } = {}) {
     }
   }
 
-  // Pesan biasa atau pesan multi-baris (daftar belanjaan / pesan forward): pecah per baris tidak kosong.
-  const lines = parseTaskLines(text);
+  // Pesan biasa atau pesan multi-baris (daftar belanjaan / pesan forward): pecah per baris tidak kosong (maksimal 25 baris).
+  const { lines, truncatedCount } = splitTaskLines(text, MAX_TASK_LINES);
   if (lines.length === 0) return null;
 
   addTasksBatch(userId, lines, 'whatsapp');
-  const prefix = lines.length > 1 ? `${lines.length} tugas ditambahkan.\n\n` : '';
+  let prefix = '';
+  if (truncatedCount > 0) {
+    prefix = `${lines.length} tugas ditambahkan (dibatasi maksimal ${MAX_TASK_LINES} baris per pesan; ${truncatedCount} baris sisanya diabaikan).\n\n`;
+  } else if (lines.length > 1) {
+    prefix = `${lines.length} tugas ditambahkan.\n\n`;
+  }
   return `${prefix}${recap(userId)}`;
 }

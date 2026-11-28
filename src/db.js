@@ -9,6 +9,22 @@ db.pragma('foreign_keys = OFF');
 const DEFAULT_REMINDER_TIMES = ['08:30', '14:00', '20:00'];
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const now = () => new Date().toISOString();
+const subscriptionUpdateListeners = new Set();
+
+export function onUserSubscriptionUpdated(listener) {
+  if (typeof listener === 'function') subscriptionUpdateListeners.add(listener);
+  return () => subscriptionUpdateListeners.delete(listener);
+}
+
+function notifySubscriptionUpdated(userId) {
+  for (const listener of subscriptionUpdateListeners) {
+    try {
+      listener(Number(userId));
+    } catch {
+      // Abaikan error listener agar transaksi DB tidak gagal.
+    }
+  }
+}
 
 export function normalizePhone(raw = '') {
   const digits = String(raw).replace(/\D/g, '');
@@ -382,6 +398,7 @@ export const updateUser = db.transaction((id, patch = {}) => {
     nextActive,
     current.id,
   );
+  if (nextActive === 1 && !current.is_active) notifySubscriptionUpdated(current.id);
   return getUserById(current.id);
 });
 
@@ -475,6 +492,7 @@ function applyPlan(userId, plan, nowDate) {
          is_active = 1
      WHERE id = ?`,
   ).run(next.type, next.months, next.days, toJakartaIso(nowDate), next.expiresAt, user.id);
+  notifySubscriptionUpdated(user.id);
   return getUserById(user.id);
 }
 
@@ -508,6 +526,7 @@ export const extendSubscription = db.transaction((userId, input = {}, nowDate = 
          renewal_notified_at = NULL, expired_notified_at = NULL, is_active = 1
      WHERE id = ?`,
   ).run(totalMonths || null, totalDays, subscribedAt, expiresAt, current.id);
+  notifySubscriptionUpdated(current.id);
   return getUserById(current.id);
 });
 

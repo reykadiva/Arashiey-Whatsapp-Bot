@@ -7,17 +7,27 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import { config, log } from './config.js';
-import { handleText } from './bot.js';
+import { MAX_INCOMING_TEXT, handleText, pruneServiceGateCooldowns } from './bot.js';
 import { getUserByPhone, updateUserChatJid } from './db.js';
 import { findUserForCandidates, numberToJid, senderCandidates } from './jid.js';
+import { describeSubscription } from './time.js';
 
 export const status = { state: 'starting', qr: null, me: null, updatedAt: Date.now() };
+
+export const FLOOD_WINDOW_MS = 15 * 1000;
+export const FLOOD_MAX_MESSAGES = 6;
+export const FLOOD_MUTE_MS = 5 * 60 * 1000;
+export const MAX_MESSAGE_AGE_MS = 60 * 1000;
+const SEEN_ID_TTL_MS = 10 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 5000;
+const PERSONAL_JID_SERVERS = new Set(['s.whatsapp.net', 'c.us', 'lid']);
 
 let sock = null;
 let generation = 0;
 let retries = 0;
 let retryTimer = null;
-const seenIds = new Set();
+const seenIds = new Map();
+const rateLimits = new Map();
 
 function setStatus(state, patch = {}) {
   Object.assign(status, { state, updatedAt: Date.now() }, patch);
@@ -82,17 +92,140 @@ function resolveUserChatJid(key, user) {
   return user.chat_jid || numberToJid(user.phone);
 }
 
-async function onMessage(s, m) {
-  const { key } = m;
-  if (!key?.remoteJid || key.fromMe || key.remoteJid === 'status@broadcast') return;
-  if (key.id) {
-    if (seenIds.has(key.id)) return;
-    seenIds.add(key.id);
-    if (seenIds.size > 500) seenIds.delete(seenIds.values().next().value);
+export function isIgnoredMessageSource(key) {
+  if (!key || !key.remoteJid || key.fromMe) return true;
+  const remote = String(key.remoteJid);
+  if (remote === 'status@broadcast') return true;
+  if (remote.endsWith('@g.us') || remote.endsWith('@broadcast') || remote.endsWith('@newsletter')) return true;
+
+  const atIdx = remote.indexOf('@');
+  const server = atIdx >= 0 ? remote.slice(atIdx + 1) : '';
+  if (!PERSONAL_JID_SERVERS.has(server)) return true;
+
+  if (key.remoteJidAlt) {
+    const alt = String(key.remoteJidAlt);
+    if (alt === 'status@broadcast' || alt.endsWith('@g.us') || alt.endsWith('@broadcast') || alt.endsWith('@newsletter')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractMessageTimestampMs(m) {
+  const raw = m?.messageTimestamp;
+  if (raw == null) return null;
+  let tsNum;
+  if (typeof raw === 'number') {
+    tsNum = raw;
+  } else if (typeof raw === 'string') {
+    tsNum = Number(raw);
+  } else if (typeof raw === 'object') {
+    if (typeof raw.toNumber === 'function') {
+      tsNum = raw.toNumber();
+    } else if ('low' in raw) {
+      tsNum = (Number(raw.high) || 0) * 4294967296 + (raw.low >>> 0);
+    }
+  }
+  if (!Number.isFinite(tsNum) || tsNum <= 0) return null;
+  return tsNum > 1e12 ? tsNum : tsNum * 1000;
+}
+
+export function isStaleMessage(m, nowMs = Date.now()) {
+  const tsMs = extractMessageTimestampMs(m);
+  if (tsMs === null) return true;
+  return nowMs - tsMs > MAX_MESSAGE_AGE_MS;
+}
+
+export function senderRateKey(key) {
+  const candidates = senderCandidates(key);
+  const phoneFirst = candidates.find((c) => c.server === 's.whatsapp.net' || c.server === 'c.us');
+  const chosen = phoneFirst || candidates[0];
+  return chosen ? `${chosen.user}@${chosen.server}` : String(key.remoteJid || '');
+}
+
+export function checkRateLimit(jid, nowMs = Date.now()) {
+  const entry = rateLimits.get(jid);
+  if (entry && entry.mutedUntil > nowMs) {
+    entry.lastSeen = nowMs;
+    return { allowed: false, muted: true, newlyMuted: false, mutedUntil: entry.mutedUntil };
   }
 
-  const text = extractText(m.message);
-  if (!text.trim()) return;
+  let timestamps = [];
+  if (entry) {
+    if (entry.mutedUntil > 0 && entry.mutedUntil <= nowMs) {
+      timestamps = [];
+    } else {
+      timestamps = entry.timestamps.filter((ts) => nowMs - ts < FLOOD_WINDOW_MS);
+    }
+  }
+
+  if (timestamps.length >= FLOOD_MAX_MESSAGES) {
+    const mutedUntil = nowMs + FLOOD_MUTE_MS;
+    rateLimits.set(jid, { timestamps: [], mutedUntil, lastSeen: nowMs });
+    return { allowed: false, muted: true, newlyMuted: true, mutedUntil };
+  }
+
+  timestamps.push(nowMs);
+  if (!entry && rateLimits.size >= MAX_CACHE_ENTRIES) {
+    pruneCaches(nowMs);
+    if (rateLimits.size >= MAX_CACHE_ENTRIES) {
+      rateLimits.delete(rateLimits.keys().next().value);
+    }
+  }
+  rateLimits.set(jid, { timestamps, mutedUntil: 0, lastSeen: nowMs });
+  return { allowed: true, muted: false, newlyMuted: false, count: timestamps.length };
+}
+
+export function pruneCaches(nowMs = Date.now()) {
+  for (const [jid, entry] of rateLimits.entries()) {
+    const muteExpired = !entry.mutedUntil || entry.mutedUntil <= nowMs;
+    const windowIdle = nowMs - entry.lastSeen >= FLOOD_WINDOW_MS;
+    if (muteExpired && windowIdle) {
+      rateLimits.delete(jid);
+    }
+  }
+  for (const [id, expiresAt] of seenIds.entries()) {
+    if (expiresAt <= nowMs) seenIds.delete(id);
+  }
+  pruneServiceGateCooldowns(nowMs);
+}
+
+export function clearRateLimits() {
+  rateLimits.clear();
+  seenIds.clear();
+}
+
+const cleanupTimer = setInterval(() => pruneCaches(), 60_000);
+cleanupTimer.unref();
+
+export async function processIncomingMessage(s, m, { nowMs = Date.now(), sendFn } = {}) {
+  const key = m?.key;
+  if (isIgnoredMessageSource(key)) return { processed: false, reason: 'ignored_source' };
+  if (isStaleMessage(m, nowMs)) return { processed: false, reason: 'stale' };
+
+  if (key.id) {
+    const prevExpiry = seenIds.get(key.id);
+    if (prevExpiry && prevExpiry > nowMs) return { processed: false, reason: 'duplicate' };
+    if (seenIds.size >= 500) {
+      for (const [id, exp] of seenIds.entries()) {
+        if (exp <= nowMs) seenIds.delete(id);
+      }
+      if (seenIds.size >= 500) seenIds.delete(seenIds.keys().next().value);
+    }
+    seenIds.set(key.id, nowMs + SEEN_ID_TTL_MS);
+  }
+
+  const trimmed = extractText(m.message).trim();
+  if (!trimmed) return { processed: false, reason: 'empty' };
+
+  const rateKey = senderRateKey(key);
+  const limit = checkRateLimit(rateKey, nowMs);
+  if (!limit.allowed) {
+    if (limit.newlyMuted) {
+      log.warn({ jid: rateKey }, 'anti-flood aktif: pengirim dibisukan sementara 5 menit');
+    }
+    return { processed: false, reason: 'rate_limited', muted: true };
+  }
 
   const candidates = senderCandidates(key);
   const user = await resolveUser(s, candidates);
@@ -101,22 +234,37 @@ async function onMessage(s, m) {
       { sender: candidates.map((c) => `${c.user}@${c.server}`) },
       'pesan ditolak: pengirim tidak terdaftar',
     );
-    return;
+    return { processed: false, reason: 'unregistered' };
   }
 
-  // Pengguna permanen yang dinonaktifkan admin ditolak senyap. Pengguna berlangganan dijawab bot.js dengan status layanan.
+  // Pengguna permanen yang dinonaktifkan admin ditolak senyap. Pengguna berlangganan dijawab bot.js dengan cooldown 12 jam.
   if (!user.is_active && user.subscription_type === 'permanent') {
     log.info({ phone: user.phone }, 'pesan ditolak: pengguna permanen nonaktif');
-    return;
+    return { processed: false, reason: 'inactive_permanent' };
   }
 
-  const chatJid = resolveUserChatJid(key, user);
-  if (chatJid && chatJid !== user.chat_jid) {
-    updateUserChatJid(user.id, chatJid);
+  const nowDate = new Date(nowMs);
+  const reply = handleText(user.id, trimmed, { nowDate, jid: rateKey });
+
+  // Jangan tulis ke DB (termasuk update chat_jid) saat pengguna nonaktif/expired atau pesan melewati batas 2000 karakter.
+  const canPersistMeta =
+    trimmed.length <= MAX_INCOMING_TEXT && user.is_active && !describeSubscription(user, nowDate).expired;
+  if (canPersistMeta) {
+    const chatJid = resolveUserChatJid(key, user);
+    if (chatJid && chatJid !== user.chat_jid) {
+      updateUserChatJid(user.id, chatJid);
+    }
   }
 
-  const reply = handleText(user.id, text);
-  if (reply) await s.sendMessage(key.remoteJid, { text: reply });
+  if (reply) {
+    const deliver = sendFn || ((target, payload) => s.sendMessage(target, payload));
+    await deliver(key.remoteJid, { text: reply });
+  }
+  return { processed: true, reply };
+}
+
+async function onMessage(s, m) {
+  await processIncomingMessage(s, m);
 }
 
 async function connect() {

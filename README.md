@@ -17,12 +17,13 @@ Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persist
 
 ### WhatsApp Bot
 - **Baileys v7 Bridge:** Uses `useMultiFileAuthState` in `auth_info/` with automatic reconnection (stops only on `loggedOut`) and live QR code generation (Data URL for the dashboard + terminal fallback).
-- **Baileys v7 JID Normalization & `chat_jid` Tracking:** Supports `remoteJid`, `remoteJidAlt`, `participant`, and `participantAlt` for private and group chats, with LID-to-phone-number lookup fallback. Automatically stores each user's latest `chat_jid` for reliable reminder delivery.
-- **Dynamic Whitelist & Real-Time Subscription Gate:** Evaluates `is_active = 1` and subscription expiry (`Asia/Jakarta`) on every incoming message. Expired or disabled subscribed accounts receive a status reply with expiry time in WIB, while permanently deactivated users stay blocked silently. If no active users exist, incoming messages are rejected (fail-closed).
+- **Baileys v7 JID Normalization & `chat_jid` Tracking:** Supports private chat JIDs (`remoteJid`, `remoteJidAlt`, `@s.whatsapp.net`, `@c.us`, `@lid`) with LID-to-phone-number lookup fallback, while strictly ignoring group (`@g.us`), `status@broadcast`, newsletter (`@newsletter`), self (`fromMe`), and stale messages older than 60 seconds during reconnects.
+- **Dynamic Whitelist & Real-Time Subscription Gate (12h Cooldown):** Evaluates `is_active = 1` and subscription expiry (`Asia/Jakarta`) on every incoming message. Expired or disabled subscribed accounts receive at most one status notice per JID every 12 hours (reset automatically when extended), with repeat messages dropped silently without database writes. Permanently deactivated users are blocked silently (fail-closed).
+- **Anti-Flood Rate Limiter & Input Abuse Guards:** Enforces an in-memory limit of 6 incoming messages per 15-second window per JID (triggering a 5-minute silent mute with periodic cache cleanup), rejects messages over 2000 characters, and caps multi-line task splitting at 25 lines per message to prevent SQLite flooding.
 - **Automatic Schema Migration & Initial Seed:** Safe automatic schema migration for older `bot.db` files (including `users`, subscription columns defaulting legacy users to `permanent`, and `one_off_reminders`). Seeds initial users from `ALLOWED_NUMBERS` in `.env` when `users` is empty on startup.
 - **Automated H-2 Renewal & Deactivation Notices:** Sends a one-time renewal reminder when a timed subscription reaches `<= 48` hours remaining (`H-2`), and automatically sets `is_active = 0` with a deactivation notice once `expires_at` passes, using a staggered 3-8 second anti-ban delay.
 - **Subscription Self-Check (`paket` / `status`):** Users can check their active plan, start date, WIB expiry date, remaining time, and subscription status directly over WhatsApp.
-- **Bulk Commands & Multi-Line Splitting:** Supports multi-number operations (`1 2 3 ok`, `1,2,3 oke`, `1 2 hapus`, `1 2 batal`) with deduplication in a single SQLite transaction, plus automatic line-by-line splitting for multi-line messages.
+- **Bulk Commands & Multi-Line Splitting:** Supports multi-number operations (`1 2 3 ok`, `1,2,3 oke`, `1 2 hapus`, `1 2 batal`) with deduplication in a single SQLite transaction, plus automatic line-by-line splitting (up to 25 lines per message).
 - **Session Tidying (`rapihin`):** Archives completed tasks to session history while moving unfinished `pending` tasks into a new active session numbered cleanly from `1`.
 - **One-Off Reminders (`ingetin`):** Supports relative durations (`30m`, `2j`, `1j30m`) and specific WIB 24-hour times (`16:30` or `16.30`, automatically rolling over to tomorrow if the time has already passed today), plus listing and bulk cancellation.
 - **Anti-Ban Staggered Delivery:** Sequential dispatch with a random 3-8 second delay whenever multiple daily or one-off reminders are due in the same minute.
@@ -61,13 +62,13 @@ Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persist
 │   └── login.js            # Login form handler
 ├── src/                    # Backend modules
 │   ├── auth.js             # Cookie session store and 15-minute IP login rate limiter
-│   ├── bot.js              # Per-user Indonesian command parser, subscription gate, bulk & ingetin handlers
+│   ├── bot.js              # Per-user command parser, 12h gate cooldown, length/line guards, ingetin
 │   ├── config.js           # Environment config and Pino logger
 │   ├── db.js               # SQLite schema, auto-migration, users, subscriptions, sessions, tasks, backup
 │   ├── jid.js              # Baileys v7 JID normalization and dynamic SQLite user lookup
 │   ├── scheduler.js        # Anti-ban subscription notices, daily/one-off reminders & weekly backup
 │   ├── time.js             # Asia/Jakarta (WIB) wall-clock, subscription & schedule parser
-│   └── whatsapp.js         # Baileys socket lifecycle, QR, message listener, document sender
+│   └── whatsapp.js         # Baileys socket lifecycle, stale/source filters, anti-flood limiter, QR & sender
 ├── .env.example            # Environment variable template
 ├── .gitignore              # Ignores dependencies, secrets, auth, and DB/backup files
 ├── package.json            # Dependencies and start scripts
@@ -80,7 +81,7 @@ Send messages from an active registered user's WhatsApp number (messages from th
 
 | Command | Example | Description |
 | :--- | :--- | :--- |
-| *Single / multi-line text* | `- Beli beras`<br>`- Telur ayam` | Adds one or multiple `pending` tasks (stripping list prefixes) and replies once with the latest recap. |
+| *Single / multi-line text* | `- Beli beras`<br>`- Telur ayam` | Adds up to 25 `pending` tasks per message (max 2000 chars, stripping list prefixes) and replies once with the recap. |
 | `<nomor...> ok` / `oke` | `1 ok` / `1 2 3 ok` / `1,2,3 oke` | Marks one or multiple tasks as `done` (`✅`) in one transaction and reports any invalid numbers. |
 | `<nomor...> batal` | `1 batal` / `1 2 batal` | Reverts one or multiple tasks from `done` back to `pending` (`❌`). |
 | `<nomor> edit <teks baru>` | `1 edit beli kopi susu` | Updates the text of task #1 and sends the updated recap. |
