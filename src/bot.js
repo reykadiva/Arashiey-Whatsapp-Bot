@@ -60,7 +60,7 @@ const SHORT_HELP = [
 ].join('\n');
 
 const FULL_MENU = [
-  '*Panduan Perintah Arashiey Bot*',
+  '*Panduan Perintah Archie ToDo*',
   '',
   '*Pencatatan & Tugas Borongan*',
   '• Kirim teks (1 baris atau banyak baris/daftar belanjaan) atau forward pesan untuk menambah tugas.',
@@ -337,7 +337,7 @@ export function buildRenewalNotice(user, nowDate = new Date(), { test = false } 
   const lines = test ? [TEST_BANNER, ''] : [];
   lines.push(
     '*Pemberitahuan Perpanjangan Layanan*',
-    `Halo ${user.name}, masa aktif layanan Arashiey Bot Anda hampir habis.`,
+    `Halo ${user.name}, masa aktif layanan Archie ToDo Anda hampir habis.`,
     `Sisa waktu: ${formatRemaining(remaining)}`,
     `Berakhir: ${whenText(info.expires_at)}`,
     '',
@@ -350,7 +350,7 @@ export function buildExpiredNotice(user, { test = false } = {}) {
   const lines = test ? [TEST_BANNER, ''] : [];
   lines.push(
     '*Layanan Dinonaktifkan*',
-    `Halo ${user.name}, layanan Arashiey Bot Anda telah dinonaktifkan karena masa aktif berakhir.`,
+    `Halo ${user.name}, layanan Archie ToDo Anda telah dinonaktifkan karena masa aktif berakhir.`,
     `Berakhir: ${whenText(user.expires_at)}`,
     '',
     'Hubungi admin untuk perpanjangan. Data tugas Anda tetap tersimpan dan layanan aktif kembali otomatis setelah diperpanjang.',

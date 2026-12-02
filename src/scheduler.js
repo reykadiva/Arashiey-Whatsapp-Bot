@@ -242,7 +242,7 @@ export async function runWeeklyBackup() {
   }
 
   const { stamp } = currentJakartaSlot();
-  const fileName = `arashiey-bot-backup-${stamp}.db`;
+  const fileName = `archie-todo-backup-${stamp}.db`;
   const tempPath = path.join(os.tmpdir(), `${fileName}-${process.pid}-${Date.now()}`);
 
   try {
@@ -251,7 +251,7 @@ export async function runWeeklyBackup() {
       recipient.jid,
       tempPath,
       fileName,
-      `Backup otomatis mingguan database Arashiey Bot (${stamp} WIB).`,
+      `Backup otomatis mingguan database Archie ToDo (${stamp} WIB).`,
     );
     log.info({ target: recipient.label, fileName }, 'auto-backup mingguan terkirim');
     return { sent: true, target: recipient.label, fileName };

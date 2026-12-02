@@ -1,5 +1,5 @@
 {
-  "name": "arashiey-bot",
+  "name": "archie-todo",
   "version": "1.0.0",
   "description": "Bot pencatat tugas WhatsApp dengan dashboard web, satu proses Node.js",
   "main": "server.js",

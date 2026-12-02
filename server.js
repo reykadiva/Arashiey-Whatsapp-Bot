@@ -339,7 +339,7 @@ app.delete('/api/one-off-reminders/:id', (req, res) => {
 
 app.get('/api/backup/download', async (req, res, next) => {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const fileName = `arashiey-bot-backup-${stamp}.db`;
+  const fileName = `archie-todo-backup-${stamp}.db`;
   const tempPath = path.join(os.tmpdir(), `${fileName}-${process.pid}-${Date.now()}`);
   try {
     await db.createBackupSnapshot(tempPath);

@@ -276,7 +276,7 @@ async function connect() {
   const s = makeWASocket({
     auth: state,
     logger: log.child({ mod: 'baileys' }, { level: 'warn' }),
-    browser: Browsers.ubuntu('Arashiey Bot'),
+    browser: Browsers.ubuntu('Archie ToDo'),
     markOnlineOnConnect: false,
     syncFullHistory: false,
   });

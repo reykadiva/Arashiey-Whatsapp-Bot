@@ -1,10 +1,10 @@
-# Arashiey Bot
+# Archie ToDo
 
 A lightweight multi-user WhatsApp task automation bot and dark-mode web dashboard running in a single Node.js process. Built for low-memory environments and Pterodactyl panels without heavy frontend bundlers.
 
 ## Overview & Workflow
 
-Arashiey Bot connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persists per-user task sessions, daily reminder schedules, one-off reminders, and access controls in SQLite (`better-sqlite3`).
+Archie ToDo connects to WhatsApp via `@whiskeysockets/baileys` (v7) and persists per-user task sessions, daily reminder schedules, one-off reminders, and access controls in SQLite (`better-sqlite3`).
 
 1. **Multi-User Isolation:** Each registered user has an isolated active session, task list, daily reminder schedule, one-off reminder queue, and session archive. Users can be added, renamed, enabled/disabled, or deleted live from the Web Dashboard without editing `.env` or restarting the server.
 2. **Single & Multi-Line Capture:** Regular or forwarded messages (including multi-line shopping lists or captioned media) from an active user are recorded into that user's active session. Multi-line messages are split automatically per non-empty line with simple list prefixes (`- `, `• `, `1. `, `2) `, `[ ] `) stripped cleanly.
@@ -119,8 +119,8 @@ Copy `.env.example` to `.env` and configure the values below:
 
 1. **Clone the repository and install dependencies:**
    ```bash
-   git clone https://github.com/reykadiva/Arashiey-Whatsapp-Bot.git
-   cd Arashiey-Whatsapp-Bot
+   git clone https://github.com/reykadiva/Archie-ToDo.git
+   cd Archie-ToDo
    npm install
    ```
 
