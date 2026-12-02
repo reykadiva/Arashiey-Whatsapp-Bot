@@ -515,6 +515,11 @@ const WA_COPY = {
   ],
   open: ['Terhubung', 'Bot menerima dan membalas pesan dari pengguna aktif.', 'ok'],
   reconnecting: ['Menyambung ulang', 'Koneksi terputus. Bot mencoba lagi otomatis.', 'warn'],
+  blocked: [
+    'Koneksi dihentikan',
+    'Server WhatsApp menolak versi Web (405) berkali-kali. Reset sesi auth_info atau perbarui Baileys, lalu tekan Sambung ulang.',
+    'bad',
+  ],
   logged_out: ['Sudah logout', 'Sesi dihapus dari server. Tekan Sambung ulang untuk mendapat QR baru.', 'bad'],
 };
 

@@ -2,6 +2,8 @@ import fs from 'node:fs/promises';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   normalizeMessageContent,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
@@ -22,10 +24,20 @@ const SEEN_ID_TTL_MS = 10 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 5000;
 const PERSONAL_JID_SERVERS = new Set(['s.whatsapp.net', 'c.us', 'lid']);
 
+// Versi WA Web dipakai pada payload handshake. Nomor revisi client yang terlalu tua ditolak server
+// dengan status 405, jadi versi selalu diambil ulang secara berkala dan dibuang setiap kali 405 terjadi.
+const VERSION_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_CONSECUTIVE_405 = 5;
+const BACKOFF_405_BASE_MS = 15_000;
+const BACKOFF_405_MAX_MS = 15 * 60 * 1000;
+
 let sock = null;
 let generation = 0;
 let retries = 0;
 let retryTimer = null;
+let consecutive405 = 0;
+let cachedVersion = null;
+let cachedVersionAt = 0;
 const seenIds = new Map();
 const rateLimits = new Map();
 
@@ -267,11 +279,60 @@ async function onMessage(s, m) {
   await processIncomingMessage(s, m);
 }
 
-async function connect() {
+function isValidVersion(version) {
+  return Array.isArray(version) && version.length === 3 && version.every((n) => Number.isInteger(n) && n >= 0);
+}
+
+// Sumber pertama membaca revisi client langsung dari web.whatsapp.com (paling akurat),
+// sumber kedua dari repo Baileys, lalu versi terakhir yang tersimpan, terakhir bawaan paket.
+async function resolveWebVersion({ force = false } = {}) {
+  if (!force && cachedVersion && Date.now() - cachedVersionAt < VERSION_TTL_MS) {
+    return { version: cachedVersion, source: 'cache' };
+  }
+
+  const sources = [
+    ['wa-web', fetchLatestWaWebVersion],
+    ['baileys-master', fetchLatestBaileysVersion],
+  ];
+
+  for (const [source, fetcher] of sources) {
+    try {
+      const result = await fetcher();
+      if (result?.error || !isValidVersion(result?.version)) {
+        log.warn({ source, err: result?.error }, 'gagal mengambil versi WA Web terbaru, coba sumber lain');
+        continue;
+      }
+      cachedVersion = result.version;
+      cachedVersionAt = Date.now();
+      return { version: cachedVersion, source };
+    } catch (err) {
+      log.warn({ err, source }, 'gagal mengambil versi WA Web terbaru, coba sumber lain');
+    }
+  }
+
+  if (cachedVersion) {
+    log.warn({ version: cachedVersion }, 'semua sumber versi gagal, memakai versi WA Web terakhir yang tersimpan');
+    return { version: cachedVersion, source: 'cache-stale' };
+  }
+
+  log.warn('semua sumber versi gagal, memakai versi bawaan paket Baileys');
+  return { version: null, source: 'package-default' };
+}
+
+function backoff405(attempt) {
+  const base = Math.min(BACKOFF_405_MAX_MS, BACKOFF_405_BASE_MS * 2 ** (attempt - 1));
+  return base + Math.floor(base * 0.2 * Math.random());
+}
+
+async function connect({ freshVersion = false } = {}) {
   clearTimeout(retryTimer);
   const id = ++generation;
   const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
   if (id !== generation) return;
+
+  const { version, source } = await resolveWebVersion({ force: freshVersion });
+  if (id !== generation) return;
+  log.info({ version: version ? version.join('.') : null, source }, 'versi WA Web untuk handshake');
 
   const s = makeWASocket({
     auth: state,
@@ -279,6 +340,7 @@ async function connect() {
     browser: Browsers.ubuntu('Archie ToDo'),
     markOnlineOnConnect: false,
     syncFullHistory: false,
+    ...(version ? { version } : {}),
   });
   sock = s;
 
@@ -303,6 +365,7 @@ async function connect() {
 
     if (connection === 'open') {
       retries = 0;
+      consecutive405 = 0;
       setStatus('open', { qr: null, me: s.user?.id ? s.user.id.split(':')[0].split('@')[0] : null });
       log.info({ me: status.me }, 'WhatsApp terhubung');
     }
@@ -316,6 +379,38 @@ async function connect() {
         log.warn('sesi WhatsApp keluar (logged out), tidak menyambung otomatis');
         return;
       }
+
+      // 405: server menolak versi WA Web pada handshake. Versi tersimpan dibuang agar percobaan
+      // berikutnya mengambil revisi client terbaru, dengan backoff panjang dan batas percobaan.
+      if (code === 405) {
+        consecutive405++;
+        cachedVersion = null;
+        cachedVersionAt = 0;
+
+        if (consecutive405 > MAX_CONSECUTIVE_405) {
+          setStatus('blocked', { qr: null, me: null });
+          log.error(
+            { code, attempts: consecutive405 },
+            'handshake 405 berulang lebih dari 5 kali: reconnect otomatis dihentikan. ' +
+              'Reset sesi dengan menghapus folder auth_info lalu scan QR ulang, atau perbarui paket ' +
+              '@whiskeysockets/baileys ke versi yang lebih baru. Setelah itu tekan Sambung ulang di dashboard.',
+          );
+          return;
+        }
+
+        const delay = backoff405(consecutive405);
+        setStatus('reconnecting', { qr: null });
+        log.warn(
+          { code, attempt: consecutive405, delay },
+          'handshake ditolak 405: mengambil ulang versi WA Web terbaru lalu menyambung ulang',
+        );
+        retryTimer = setTimeout(
+          () => connect({ freshVersion: true }).catch((err) => log.error({ err }, 'reconnect 405 gagal')),
+          delay,
+        );
+        return;
+      }
+
       retries++;
       const delay = code === DisconnectReason.restartRequired ? 0 : Math.min(30_000, 2000 * retries);
       setStatus('reconnecting', { qr: null });
@@ -337,8 +432,11 @@ export function start() {
 export async function reconnect() {
   dropSocket();
   retries = 0;
+  consecutive405 = 0;
+  cachedVersion = null;
+  cachedVersionAt = 0;
   setStatus('starting', { qr: null });
-  await connect();
+  await connect({ freshVersion: true });
 }
 
 export async function logout() {
